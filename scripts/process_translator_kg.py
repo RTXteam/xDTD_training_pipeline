@@ -35,17 +35,26 @@ if __name__ == '__main__':
     ## ============================================================
     ## Auto-detect biolink version from KGX content_metadata.json
     ## ============================================================
-    metadata_path = os.path.join(os.path.dirname(args.nodes_jsonl), 'content_metadata.json')
+    kg_dir = os.path.dirname(args.nodes_jsonl)
     biolink_version = args.biolink_version
-    if os.path.isfile(metadata_path):
+    detected_from = None
+    for metadata_name, version_key in (('content_metadata.json', 'biolink_model_version'),
+                                       ('graph-metadata.json', 'translator:biolinkVersion')):
+        metadata_path = os.path.join(kg_dir, metadata_name)
+        if not os.path.isfile(metadata_path):
+            continue
         with open(metadata_path) as f:
             metadata = json.load(f)
-        biolink_version = metadata.get('biolink_model_version', args.biolink_version)
-        logger.info(f"Detected biolink version {biolink_version} from {metadata_path}")
+        if metadata.get(version_key):
+            biolink_version = str(metadata[version_key]).lstrip('v')
+            detected_from = metadata_path
+            break
+    if detected_from:
+        logger.info(f"Detected biolink version {biolink_version} from {detected_from}")
     else:
         logger.info(
-            f"content_metadata.json not found at {metadata_path}; "
-            f"using fallback biolink version {biolink_version}"
+            f"No KGX metadata with a biolink version (content_metadata.json / graph-metadata.json) "
+            f"found in {kg_dir}; using fallback biolink version {biolink_version}"
         )
 
     with open(os.path.join(output_path, 'biolink_version.txt'), 'w') as f:

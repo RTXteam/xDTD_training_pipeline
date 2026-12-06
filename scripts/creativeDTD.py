@@ -9,12 +9,12 @@ import graph_tool.all as gt
 import numpy as np
 import polars as pl
 import torch
-from hummingbird.ml import convert
 from tqdm import tqdm
 
 from knowledge_graph import KnowledgeGraph
 from kg_env import KGEnvironment
 from models import DiscriminatorActorCritic
+from xgb_ensemble import convert_to_pytorch
 
 ## Import Personal Packages
 pathlist = os.getcwd().split(os.path.sep)
@@ -29,7 +29,42 @@ UNINFORMATIVE_PREDICATES = frozenset([
 ])
 
 
+def load_kg_name_lookup(data_path: str):
+    """Load a curie→name dict from filtered_graph_nodes_info.txt.
+
+    This is used to resolve names locally instead of calling the Node
+    Normalization API at prediction time.
+    """
+    import csv
+    name_lookup = {}
+    path = os.path.join(data_path, 'filtered_graph_nodes_info.txt')
+    with open(path) as f:
+        reader = csv.DictReader(f, delimiter='\t')
+        for row in reader:
+            name_lookup[row['id']] = row['name']
+    return name_lookup
+
+
 class creativeDTD:
+
+    @property
+    def name_lookup(self):
+        """Lazy-loading curie→name dict from the KG source file.
+
+        """
+        if not hasattr(self, '_name_lookup') or self._name_lookup is None:
+            data_dir = getattr(self.args, 'data_dir', None)
+            if data_dir is None:
+                return {}
+            self._name_lookup = load_kg_name_lookup(data_dir)
+            logger = getattr(self.args, 'logger', None)
+            if logger:
+                logger.info(f"Loaded {len(self._name_lookup)} node names from KG source")
+        return self._name_lookup
+
+    @name_lookup.setter
+    def name_lookup(self, value):
+        self._name_lookup = value
 
     def __init__(self, args, data_path: str, model_path: str):
         self.args = args
@@ -51,7 +86,7 @@ class creativeDTD:
 
         ## Load ML model
         self.ML_model = utils.load_ML_model(model_path)
-        pretrain_model = convert(self.ML_model, 'pytorch')
+        pretrain_model = convert_to_pytorch(self.ML_model, logger=getattr(self.args, 'logger', None))
 
         ## Load RL model
         self.kg = KnowledgeGraph(
@@ -84,6 +119,14 @@ class creativeDTD:
             self.args.relation2id[e] for e in UNINFORMATIVE_PREDICATES
             if e in self.args.relation2id
         ])
+        self._uninformative_set = frozenset(self._filter_edge_ids.tolist())
+
+        ## Prune edges whose ONLY relations are uninformative (speeds up BFS)
+        if self._uninformative_set:
+            keep = self.G.new_edge_property("bool")
+            for e in self.G.edges():
+                keep[e] = bool(self.etype[e] - self._uninformative_set)
+            self.G.set_edge_filter(keep)
 
         self.disease_curie = None
         self.top_N_drugs = None
@@ -124,15 +167,19 @@ class creativeDTD:
         cutoff = self.args.max_path
         self._filtered_drug_pool = []
 
+        # Single reverse BFS: find all nodes that can reach the disease
+        # within `cutoff` hops.  This is equivalent to checking
+        # gt.all_paths(G, drug, disease, cutoff) for every drug, but
+        # does one BFS instead of 5,382 — critical for diseases with
+        # 0 reachable drugs (13 min → <1 s).
+        G_rev = gt.GraphView(self.G, reversed=True)
+        dist_arr = gt.shortest_distance(G_rev, source=tgt_id, max_dist=cutoff).a
         for drug in self.drug_curie_ids:
             src_id = self.args.entity2id.get(drug)
             if src_id is None:
                 continue
-            try:
-                next(gt.all_paths(self.G, src_id, tgt_id, cutoff=cutoff))
+            if dist_arr[src_id] <= cutoff:
                 self._filtered_drug_pool.append(drug)
-            except StopIteration:
-                continue
 
         self.args.logger.info(
             f"Path filter: {len(self._filtered_drug_pool)}/{len(self.drug_curie_ids)} "
@@ -166,8 +213,12 @@ class creativeDTD:
             })
             .sort('tp_score', descending=True)
             .with_columns(
-                pl.col('drug_id').map_elements(utils.id_to_name, return_dtype=pl.Utf8).alias('drug_name'),
-                pl.col('disease_id').map_elements(utils.id_to_name, return_dtype=pl.Utf8).alias('disease_name'),
+                pl.col('drug_id').map_elements(
+                    lambda curie: self.name_lookup.get(curie), return_dtype=pl.Utf8,
+                ).alias('drug_name'),
+                pl.col('disease_id').map_elements(
+                    lambda curie: self.name_lookup.get(curie), return_dtype=pl.Utf8,
+                ).alias('disease_name'),
             )
             .select(['drug_id', 'drug_name', 'disease_id', 'disease_name', 'tn_score', 'tp_score', 'unknown_score'])
             .filter(pl.col('tp_score') >= threshold)
@@ -196,6 +247,7 @@ class creativeDTD:
         self.args.logger.info(f"Extracting all paths (max len 3) for disease {self.top_N_drugs['disease_id'][0]}")
         self.filtered_res_all_paths = {}
         self_loop = self.args.relation2id['SELF_LOOP_RELATION']
+        uninformative = self._uninformative_set
 
         for row in self.top_N_drugs.iter_rows(named=True):
             source, target = row['drug_id'], row['disease_id']
@@ -208,9 +260,18 @@ class creativeDTD:
             for path in gt.all_paths(self.G, src_id, tgt_id, cutoff=3):
                 path = list(path)
                 path_with_rels = [path[0]]
+                skip_path = False
                 for i in range(len(path) - 1):
-                    path_with_rels.append(list(self.etype[self.G.edge(path[i], path[i + 1])]))
+                    rels = list(self.etype[self.G.edge(path[i], path[i + 1])])
+                    if uninformative:
+                        rels = [r for r in rels if r not in uninformative]
+                    if not rels:
+                        skip_path = True
+                        break
+                    path_with_rels.append(rels)
                     path_with_rels.append(path[i + 1])
+                if skip_path:
+                    continue
 
                 for flat in itertools.product(
                     *([x] if not isinstance(x, list) else x for x in path_with_rels)
@@ -226,18 +287,30 @@ class creativeDTD:
                 continue
             edge_mat = torch.tensor(relation_paths)
             node_mat = torch.tensor(np.array(entity_paths, dtype=int))
-            edge_mat, node_mat = self._filter_edge_tensor(edge_mat, node_mat)
             if edge_mat.shape[0] > 0:
                 self.filtered_res_all_paths[(source, target)] = [edge_mat, node_mat]
 
         return True
 
     def _make_path(self, rel_vec, ent_vec, score):
-        segments = [
-            self.args.id2entity[ent_vec[i]] + '->' + self.args.id2relation[rel_vec[i + 1]]
-            for i in range(len(ent_vec) - 1)
-        ]
-        segments.append(self.args.id2entity[ent_vec[-1]])
+        self_loop_id = self.args.relation2id.get('SELF_LOOP_RELATION')
+        # Reject paths with SELF_LOOP in middle positions (invalid).
+        # Middle = positions 2..N-2 of rel_vec (skip slot 0 which is always
+        # SELF_LOOP start-padding, and slot 1 which is the first real hop).
+        for mid in rel_vec[2:-1]:
+            if mid == self_loop_id:
+                return None
+        # Build clean path string, stopping at trailing SELF_LOOP padding.
+        segments = []
+        for i in range(len(ent_vec) - 1):
+            r = rel_vec[i + 1]
+            if r == self_loop_id:
+                break
+            segments.append(
+                self.args.id2entity[ent_vec[i]] + '->'
+                + self.args.id2relation[r]
+            )
+        segments.append(self.args.id2entity[ent_vec[len(segments)]])
         return ['->'.join(segments), score]
 
     def _batch_get_true(self, batch_action_spaces, batch_true_actions):
@@ -312,21 +385,24 @@ class creativeDTD:
             edge_sorted = edge_mat[indices]
             node_sorted = node_mat[indices]
 
-            seen, top_indices = set(), []
-            for i, nodes in enumerate(node_sorted.numpy()):
-                key = tuple(nodes)
-                if key not in seen:
-                    seen.add(key)
-                top_indices.append(i)
-                if len(seen) >= M:
+            valid_paths, seen = [], set()
+            for i in range(node_sorted.shape[0]):
+                if len(valid_paths) >= M:
                     break
-
-            self.filtered_res_all_paths[(source, target)] = [
-                self._make_path(
+                key = tuple(node_sorted[i].numpy())
+                if key in seen:
+                    continue
+                seen.add(key)
+                p = self._make_path(
                     edge_sorted[i].numpy(), node_sorted[i].numpy(),
                     sorted_scores[i].numpy().item(),
                 )
-                for i in top_indices
-            ]
+                if p is not None:
+                    valid_paths.append(p)
+            self.filtered_res_all_paths[(source, target)] = valid_paths
 
+        # Remove drug-disease pairs whose paths were all invalidated.
+        self.filtered_res_all_paths = {
+            k: v for k, v in self.filtered_res_all_paths.items() if v
+        }
         return self.filtered_res_all_paths

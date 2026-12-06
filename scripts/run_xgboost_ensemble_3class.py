@@ -7,6 +7,12 @@ Key design:
   - Best HPs retrained on full TRAIN data
   - Final prediction = mean of predict_proba across shards
 
+Evaluation:
+  - The labelled test set only contains TP/TN pairs, so classification metrics are reported
+    ONLY on the renormalized 2-class scores: P(Synth) is dropped and P(TN), P(TP) are scaled to
+    sum to 1.
+  - Ranking metrics use the raw 3-class P(TP) as the "treat score" (as in the original script).
+
 """
 
 import argparse
@@ -24,8 +30,7 @@ import numpy as np
 import polars as pl
 import xgboost as xgb
 from datetime import datetime
-from sklearn.metrics import (accuracy_score, f1_score, precision_score,
-                             recall_score, confusion_matrix)
+from sklearn.metrics import f1_score, precision_recall_curve
 from sklearn.model_selection import StratifiedShuffleSplit
 from skopt import gp_minimize
 from skopt.space import Integer, Real
@@ -37,8 +42,8 @@ ROOTPath = os.path.sep.join([*pathlist[:(ROOTindex + 1)]])
 sys.path.append(os.path.join(ROOTPath, 'scripts'))
 import utils
 from utils import (give_recall_at_n, give_hit_at_k, give_disease_specific_mrr,
-                   give_precision_recall_curve,
                    plot_av_ranking_metrics, plot_negative_metrics)
+from xgb_ensemble import XGBoostEnsemble, renormalize_two_class, two_class_metrics
 
 
 # ─── Replacement-based synthetic negative generation ──────────────
@@ -108,20 +113,61 @@ def generate_X_and_y(data_df, entity_embeddings_dict, pair_emb='concatenate'):
     return X, y
 
 
-# ─── Ensemble wrapper ────────────────────────────────────────────────────────
+# ─── All drug x all disease evaluation matrix ────────────────────────────────
 
-class XGBoostEnsemble:
-    """Ensemble of XGBoost models that averages predict_proba."""
+def score_all_pairs(ensemble, entity_embeddings_dict, all_drug_ids, all_disease_ids,
+                    train_data, test_data, pair_emb, logger):
+    """Score every drug x disease pair (training pairs excluded) with the raw 3-class P(TP).
 
-    def __init__(self, models):
-        self.models = models
+    The "treat score" used for the ranking metrics is P(TP) of the 3-class ensemble (not
+    renormalized), as in the original random-forest evaluation and as used by the RL reward.
+    """
+    logger.info(f"Matrix: {len(all_drug_ids)} drugs × {len(all_disease_ids)} diseases")
 
-    def predict_proba(self, X):
-        probas = np.stack([m.predict_proba(X) for m in self.models], axis=0)
-        return probas.mean(axis=0)
+    exclude_pairs = set(zip(
+        train_data['source'].to_list(), train_data['target'].to_list()
+    ))
 
-    def predict(self, X):
-        return np.argmax(self.predict_proba(X), axis=1)
+    test_pos_pairs = set(zip(
+        test_data.filter(pl.col('y') == 1)['source'].to_list(),
+        test_data.filter(pl.col('y') == 1)['target'].to_list(),
+    ))
+    test_neg_pairs = set(zip(
+        test_data.filter(pl.col('y') == 0)['source'].to_list(),
+        test_data.filter(pl.col('y') == 0)['target'].to_list(),
+    ))
+    logger.info(f"Excluding {len(exclude_pairs):,} train pairs; "
+                f"{len(test_pos_pairs)} test positives, {len(test_neg_pairs)} test negatives")
+
+    sources_all, targets_all, scores_all = [], [], []
+    pos_flags, neg_flags = [], []
+
+    for disease_id in tqdm(all_disease_ids, desc="Scoring drug-disease pairs"):
+        drugs_batch = [d for d in all_drug_ids if (d, disease_id) not in exclude_pairs]
+        if not drugs_batch:
+            continue
+        disease_emb = entity_embeddings_dict[disease_id]
+        drug_embs = np.array([entity_embeddings_dict[d] for d in drugs_batch])
+        if pair_emb == 'concatenate':
+            X = np.hstack([drug_embs, np.tile(disease_emb, (len(drugs_batch), 1))])
+        else:
+            X = drug_embs * disease_emb
+
+        treat_scores = ensemble.predict_proba(X)[:, 1]
+
+        sources_all.extend(drugs_batch)
+        targets_all.extend([disease_id] * len(drugs_batch))
+        scores_all.extend(treat_scores.tolist())
+        pos_flags.extend((d, disease_id) in test_pos_pairs for d in drugs_batch)
+        neg_flags.extend((d, disease_id) in test_neg_pairs for d in drugs_batch)
+
+    return pl.DataFrame({
+        'source': sources_all,
+        'target': targets_all,
+        'treat score': scores_all,
+        'is_known_positive': pos_flags,
+        'is_known_negative': neg_flags,
+    })
 
 
 # ─── skopt Gaussian Process HPO (inner split) ───────────────────────
@@ -382,10 +428,15 @@ if __name__ == "__main__":
             fraction=1.0, shuffle=True, seed=shard_seed
         )
 
-        logger.info(f"  Shard {shard_idx} train: {shard_train.height} "
-                     f"(pos={shard_train.filter(pl.col('y')==1).height}, "
-                     f"neg={shard_train.filter(pl.col('y')==0).height}, "
-                     f"synth={shard_train.filter(pl.col('y')==2).height})")
+        train_counts = {
+            'rows': int(shard_train.height),
+            'tp': int(shard_train.filter(pl.col('y') == 1).height),
+            'tn': int(shard_train.filter(pl.col('y') == 0).height),
+            'synth': int(shard_train.filter(pl.col('y') == 2).height),
+        }
+        logger.info(f"  Shard {shard_idx} train: {train_counts['rows']} "
+                     f"(pos={train_counts['tp']}, neg={train_counts['tn']}, "
+                     f"synth={train_counts['synth']})")
 
         # Generate features
         train_X, train_y = generate_X_and_y(shard_train, entity_embeddings_dict,
@@ -404,6 +455,7 @@ if __name__ == "__main__":
             logger=logger,
         )
 
+        params['train_counts'] = train_counts      # recorded so the report can state the real synthetic-negative counts
         shard_models.append(model)
         shard_params.append(params)
 
@@ -416,8 +468,10 @@ if __name__ == "__main__":
 
     # ── Build ensemble ───────────────────────────────────────────────────
     ensemble = XGBoostEnsemble(shard_models)
-    joblib.dump(ensemble, os.path.join(out_dir, 'xgboost_model.pt'))
-    logger.info(f"\nEnsemble saved ({args.n_shards} shards)")
+    ensemble_path = os.path.join(out_dir, 'xgboost_model.pt')
+    joblib.dump(ensemble, ensemble_path)
+    logger.info(f"\nEnsemble saved ({len(shard_models)} shards) to {ensemble_path} "
+                f"(class {type(ensemble).__module__}.{type(ensemble).__name__})")
 
     # ── Save entity embeddings for RL pipeline compatibility ─────────────
     emb_path = os.path.join(out_dir, 'entity_embeddings.npy')
@@ -439,83 +493,53 @@ if __name__ == "__main__":
     test_X, test_y = generate_X_and_y(test_data, entity_embeddings_dict,
                                        pair_emb=args.pair_emb)
 
+    # Raw 3-class probabilities: columns = [P(TN), P(TP), P(Synth)].  The labelled test set only has
+    # TN/TP pairs, so classification is scored on the RENORMALIZED 2-class probabilities
+    # (P(Synth) dropped, P(TN) and P(TP) scaled to sum to 1); rows with y == 2 would be excluded.
+    # Scoring the raw 3-class argmax against a test set without a synthetic class would average an
+    # empty label into macro-F1 (F1 = 0) and is therefore not reported.
     test_probas = ensemble.predict_proba(test_X)
-    test_preds = np.argmax(test_probas, axis=1)
-    test_acc = (test_preds == test_y).mean()
-    test_f1 = f1_score(test_y, test_preds, average='macro')
-    logger.info(f"Test Accuracy: {test_acc:.5f}")
-    logger.info(f"Test Macro F1: {test_f1:.5f}")
+    scored = test_y != 2
+    test_y_2class = test_y[scored]
+    test_probas_2class = renormalize_two_class(test_probas[scored])
+    metrics_2class = two_class_metrics(test_y_2class, test_probas_2class)
+    test_acc = metrics_2class['accuracy']
+    test_f1 = metrics_2class['macro_f1']
+    logger.info(f"Test (TP vs TN, renormalized): Accuracy={test_acc:.5f}, Macro F1={test_f1:.5f}, "
+                f"ROC-AUC={metrics_2class['roc_auc']:.5f}, AP={metrics_2class['average_precision']:.5f}")
 
+    shard_metrics = []
     for i, model in enumerate(shard_models):
-        shard_probas = model.predict_proba(test_X)
-        shard_preds = np.argmax(shard_probas, axis=1)
-        shard_acc = (shard_preds == test_y).mean()
-        shard_f1 = f1_score(test_y, shard_preds, average='macro')
-        logger.info(f"  Shard {i}: acc={shard_acc:.5f}, F1={shard_f1:.5f}")
+        m = two_class_metrics(test_y_2class,
+                              renormalize_two_class(model.predict_proba(test_X)[scored]))
+        shard_metrics.append(m)
+        logger.info(f"  Shard {i}: acc={m['accuracy']:.5f}, macro F1={m['macro_f1']:.5f}, "
+                    f"ROC-AUC={m['roc_auc']:.5f}")
 
     with open(os.path.join(out_dir, 'classification_results.pkl'), 'wb') as f:
         pickle.dump({
-            'test_acc': test_acc,
-            'test_f1': test_f1,
+            'test_acc': test_acc,                      # renormalized TP-vs-TN accuracy
+            'test_f1': test_f1,                        # renormalized TP-vs-TN macro F1
+            'metrics_2class': metrics_2class,
+            'shard_metrics_2class': shard_metrics,
             'shard_params': shard_params,
-            'test_probas': test_probas,
+            'test_probas': test_probas,                # raw 3-class [P(TN), P(TP), P(Synth)]
+            'test_probas_2class': test_probas_2class,  # renormalized [P(TN), P(TP)]
             'test_y': test_y,
+            'test_y_2class': test_y_2class,
         }, f)
 
     # ── Build all drug × all disease evaluation matrix ────────────────────
     logger.info(f"\n{'='*60}")
     logger.info("Building full drug × disease evaluation matrix")
     logger.info(f"{'='*60}")
-    logger.info(f"Matrix: {len(all_drug_ids)} drugs × {len(all_disease_ids)} diseases")
-
-    exclude_pairs = set(zip(
-        train_data['source'].to_list(), train_data['target'].to_list()
-    ))
-
-    test_pos_pairs = set(zip(
-        test_data.filter(pl.col('y') == 1)['source'].to_list(),
-        test_data.filter(pl.col('y') == 1)['target'].to_list(),
-    ))
-    test_neg_pairs = set(zip(
-        test_data.filter(pl.col('y') == 0)['source'].to_list(),
-        test_data.filter(pl.col('y') == 0)['target'].to_list(),
-    ))
-    logger.info(f"Excluding {len(exclude_pairs):,} train pairs; "
-                f"{len(test_pos_pairs)} test positives, {len(test_neg_pairs)} test negatives")
-
-    sources_all, targets_all, scores_all = [], [], []
-    pos_flags, neg_flags = [], []
-
-    for disease_id in tqdm(all_disease_ids, desc="Scoring drug-disease pairs"):
-        drugs_batch = [d for d in all_drug_ids if (d, disease_id) not in exclude_pairs]
-        if not drugs_batch:
-            continue
-        disease_emb = entity_embeddings_dict[disease_id]
-        drug_embs = np.array([entity_embeddings_dict[d] for d in drugs_batch])
-        if args.pair_emb == 'concatenate':
-            X = np.hstack([drug_embs, np.tile(disease_emb, (len(drugs_batch), 1))])
-        else:
-            X = drug_embs * disease_emb
-
-        treat_scores = ensemble.predict_proba(X)[:, 1]
-
-        sources_all.extend(drugs_batch)
-        targets_all.extend([disease_id] * len(drugs_batch))
-        scores_all.extend(treat_scores.tolist())
-        pos_flags.extend((d, disease_id) in test_pos_pairs for d in drugs_batch)
-        neg_flags.extend((d, disease_id) in test_neg_pairs for d in drugs_batch)
-
-    matrix = pl.DataFrame({
-        'source': sources_all,
-        'target': targets_all,
-        'treat score': scores_all,
-        'is_known_positive': pos_flags,
-        'is_known_negative': neg_flags,
-    })
+    matrix_path = os.path.join(out_dir, 'evaluation_matrix.parquet')
+    matrix = score_all_pairs(ensemble, entity_embeddings_dict, all_drug_ids, all_disease_ids,
+                             train_data, test_data, args.pair_emb, logger)
+    matrix.write_parquet(matrix_path)
     logger.info(f"Matrix: {matrix.height:,} pairs, "
                 f"{matrix.filter(pl.col('is_known_positive')).height} test positives, "
                 f"{matrix.filter(pl.col('is_known_negative')).height} test negatives")
-    matrix.write_parquet(os.path.join(out_dir, 'evaluation_matrix.parquet'))
 
     # ── Recall@n ─────────────────────────────────────────────────────────
     n_max = matrix.height
@@ -546,8 +570,8 @@ if __name__ == "__main__":
 
     # ── Save ranking metrics to JSON for cross-setting comparison ────────
     ranking_metrics = {
-        'test_acc': float(test_acc),
-        'test_f1': float(test_f1),
+        'test_acc': float(test_acc),     # renormalized TP-vs-TN accuracy
+        'test_f1': float(test_f1),       # renormalized TP-vs-TN macro F1
         'mrr': float(mrr),
     }
     for target_n in log_targets:
@@ -600,13 +624,14 @@ if __name__ == "__main__":
     plt.close()
     logger.info("Saved treat_score_distribution.png")
 
-    # Precision-Recall curve
-    prec, rec = give_precision_recall_curve(matrix)
+    # Precision-Recall curve of TP vs TN on the renormalized P(TP | TN or TP)
+    prec_curve, rec_curve, _ = precision_recall_curve(test_y_2class, test_probas_2class[:, 1])
     fig, ax = plt.subplots(figsize=(8, 6))
-    ax.plot(rec, prec, linewidth=2, label='XGBoost Ensemble')
-    ax.set_xlabel('Recall')
-    ax.set_ylabel('Precision')
-    ax.set_title('Precision-Recall Curve')
+    ax.plot(rec_curve, prec_curve, linewidth=2,
+            label=f"XGBoost Ensemble (AP = {metrics_2class['average_precision']:.3f})")
+    ax.set_xlabel('Recall (TP)')
+    ax.set_ylabel('Precision (TP)')
+    ax.set_title('Precision-Recall Curve (TP vs TN, renormalized P(TP))')
     ax.legend()
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
@@ -628,21 +653,28 @@ if __name__ == "__main__":
         if os.path.exists(src):
             shutil.copy2(src, os.path.join(figures_dir, fname))
 
-    # Compute renormalized 2-class metrics (exclude y=2 synthetic pairs from test)
-    test_mask_2class = test_y != 2
-    test_y_2class = test_y[test_mask_2class]
-    test_preds_2class = test_preds[test_mask_2class]
-    test_probas_2class = test_probas[test_mask_2class]
+    # Renormalized 2-class metrics (computed above); the report intentionally shows only these.
+    acc_2class = metrics_2class['accuracy']
+    f1_2class = metrics_2class['macro_f1']
+    prec_2class = metrics_2class['macro_precision']
+    rec_2class = metrics_2class['macro_recall']
+    cm = metrics_2class['confusion_matrix']          # rows = actual (TN, TP), cols = predicted (TN, TP)
+    n_tn_test = int((test_y_2class == 0).sum())
+    n_tp_test = int((test_y_2class == 1).sum())
 
-    acc_2class = accuracy_score(test_y_2class, test_preds_2class)
-    f1_2class = f1_score(test_y_2class, test_preds_2class, average='macro')
-    prec_2class = precision_score(test_y_2class, test_preds_2class, average='macro', zero_division=0)
-    rec_2class = recall_score(test_y_2class, test_preds_2class, average='macro', zero_division=0)
+    entity_dim = len(next(iter(entity_embeddings_dict.values())))
+    n_pair_features = getattr(shard_models[0], 'n_features_in_', 'N/A')
 
-    # 3-class metrics
-    acc_3class = accuracy_score(test_y, test_preds)
-    f1_3class = f1_score(test_y, test_preds, average='macro')
-    cm_3class = confusion_matrix(test_y, test_preds)
+    # Synthetic-negative counts per shard (recorded in model_params.json at training time)
+    shard_counts = [p.get('train_counts') for p in shard_params]
+    if shard_counts and all(shard_counts):
+        total_synth = sum(c['synth'] for c in shard_counts)
+        total_rows = sum(c['rows'] for c in shard_counts)
+        synth_desc = (' / '.join(f"{c['synth']:,}" for c in shard_counts)
+                      + f" synthetic rows in shards 0..{len(shard_counts) - 1} "
+                        f"({100.0 * total_synth / total_rows:.1f}% of the shards' training rows)")
+    else:
+        synth_desc = 'counts not recorded for this run'
 
     report_lines = [
         "# XGBoost Ensemble — Evaluation Report",
@@ -666,10 +698,10 @@ if __name__ == "__main__":
         "### Model Settings",
         f"- **Ensemble shards**: {args.n_shards}",
         f"- **Pair embedding**: {args.pair_emb}",
-        f"- **Embedding dim**: {len(next(iter(entity_embeddings_dict.values())))}",
-        f"- **Synthetic negatives per shard**: "
-        f"~{shard_models[0].n_features_in_ if hasattr(shard_models[0], 'n_features_in_') else 'N/A'} features, "
-        f"n_replacements={args.n_replacements}",
+        f"- **Embedding dim (per entity)**: {entity_dim}",
+        f"- **Pair feature dim (model input)**: {n_pair_features}",
+        f"- **Synthetic negatives (y=2)**: {synth_desc}; "
+        f"{args.n_replacements} drug + {args.n_replacements} disease replacements per training positive",
         f"- **HPO**: skopt GP, {args.n_calls} calls, "
         f"inner test_size={args.hpo_inner_test_size}",
         f"- **Seed**: {args.seed}",
@@ -691,28 +723,18 @@ if __name__ == "__main__":
 
     report_lines.extend([
         "",
-        "## 2. Classification Performance",
+        "## 2. Classification Performance (TP vs TN, renormalized)",
         "",
-        "### 3-Class Metrics (TP / TN / Synthetic)",
+        "The ensemble is trained on three classes (TN, TP, synthetic negative), but the labelled test set "
+        "only contains TP and TN pairs. Classification is therefore scored on the **renormalized 2-class "
+        "probabilities**: the synthetic-negative probability is dropped and the other two are rescaled to "
+        "sum to one, `P(TP | TN or TP) = P(TP) / (P(TN) + P(TP))`. A pair is predicted TP when this value "
+        "is above 0.5 (equivalently P(TP) > P(TN)). This is the same \"scaled to 2 class\" evaluation the "
+        "original random-forest script used.",
         "",
-        "| Metric | Value |",
-        "|--------|:-----:|",
-        f"| Accuracy | {acc_3class:.4f} |",
-        f"| Macro F1 | {f1_3class:.4f} |",
+        f"Evaluated on {n_tn_test + n_tp_test:,} test pairs (TN: {n_tn_test:,}, TP: {n_tp_test:,}).",
         "",
-        "### Confusion Matrix (3-class)",
-        "",
-        "| | Pred TP | Pred TN | Pred Synth |",
-        "|---|:---:|:---:|:---:|",
-    ])
-    for i, label in enumerate(['Actual TP', 'Actual TN', 'Actual Synth']):
-        if i < cm_3class.shape[0]:
-            row = cm_3class[i]
-            report_lines.append(f"| {label} | {row[0]} | {row[1]} | {row[2] if len(row) > 2 else 0} |")
-
-    report_lines.extend([
-        "",
-        "### Renormalized 2-Class Metrics (TP vs TN only)",
+        "### Overall Metrics",
         "",
         "| Metric | Value |",
         "|--------|:-----:|",
@@ -720,8 +742,44 @@ if __name__ == "__main__":
         f"| Macro F1 | {f1_2class:.4f} |",
         f"| Macro Precision | {prec_2class:.4f} |",
         f"| Macro Recall | {rec_2class:.4f} |",
+        f"| ROC-AUC | {metrics_2class['roc_auc']:.4f} |",
+        f"| Average Precision (PR-AUC) | {metrics_2class['average_precision']:.4f} |",
+        "",
+        "### Per-Class Metrics",
+        "",
+        "| Class | Precision | Recall | F1 | Support |",
+        "|-------|:---------:|:------:|:--:|:-------:|",
+    ])
+    for class_name in ['TN', 'TP']:
+        pc = metrics_2class['per_class'][class_name]
+        report_lines.append(f"| {class_name} | {pc['precision']:.4f} | {pc['recall']:.4f} | "
+                            f"{pc['f1']:.4f} | {pc['support']:,} |")
+
+    report_lines.extend([
+        "",
+        "### Confusion Matrix (rows = actual, columns = predicted)",
+        "",
+        "| | Pred TN | Pred TP |",
+        "|---|:---:|:---:|",
+        f"| **Actual TN** | {cm[0][0]:,} | {cm[0][1]:,} |",
+        f"| **Actual TP** | {cm[1][0]:,} | {cm[1][1]:,} |",
+        "",
+        "### Per-Shard Metrics (same renormalized scoring)",
+        "",
+        "| Model | Accuracy | Macro F1 | ROC-AUC |",
+        "|-------|:--------:|:--------:|:-------:|",
+    ])
+    for i, m in enumerate(shard_metrics):
+        report_lines.append(f"| Shard {i} | {m['accuracy']:.4f} | {m['macro_f1']:.4f} | {m['roc_auc']:.4f} |")
+    report_lines.append(f"| **Ensemble (mean of shard probabilities)** | {acc_2class:.4f} | "
+                        f"{f1_2class:.4f} | {metrics_2class['roc_auc']:.4f} |")
+
+    report_lines.extend([
         "",
         "## 3. Ranking Performance (Drug Repurposing Evaluation)",
+        "",
+        "Ranking uses the raw 3-class `P(TP)` of the ensemble as the treat score (not renormalized), as in "
+        "the original evaluation and as the basis of the RL reward.",
         "",
         "### MRR & Hit@K",
         "",
@@ -765,11 +823,13 @@ if __name__ == "__main__":
         f.write('\n'.join(report_lines) + '\n')
     logger.info(f"Evaluation report saved to {report_path}")
 
-    # Also save ranking metrics with additional 2-class metrics
+    # Also save the renormalized 2-class metrics (test_acc / test_f1 above are the same two numbers)
     ranking_metrics['acc_2class'] = float(acc_2class)
     ranking_metrics['f1_2class'] = float(f1_2class)
     ranking_metrics['prec_2class'] = float(prec_2class)
     ranking_metrics['rec_2class'] = float(rec_2class)
+    ranking_metrics['roc_auc_2class'] = float(metrics_2class['roc_auc'])
+    ranking_metrics['ap_2class'] = float(metrics_2class['average_precision'])
     with open(os.path.join(out_dir, 'ranking_metrics.json'), 'w') as f:
         json.dump(ranking_metrics, f, indent=2)
 

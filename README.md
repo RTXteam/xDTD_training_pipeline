@@ -10,13 +10,14 @@ Please cite via:
 
 > Ma, C., Zhou, C., Wang, H., & Koslicki, D. (2023). KGML-xDTD: a knowledge graph-based machine learning framework for drug treatment prediction and mechanism description. *GigaScience*, 12, giad057. [https://doi.org/10.1093/gigascience/giad057](https://academic.oup.com/gigascience/article/doi/10.1093/gigascience/giad057/7246583)
 
-&nbsp;
+ 
 
 ## Table of Contents
 
 - [Installation](#installation)
 - [Configuration](#configuration)
 - [Prerequisites](#prerequisites)
+- [Pre-flight Dry-Run](#pre-flight-dry-run)
 - [Running the Pipeline](#running-the-pipeline)
 - [Pipeline Steps](#pipeline-steps)
   - [Step 1 — Download Data](#step-1--download-data)
@@ -40,6 +41,7 @@ Please cite via:
   - [Step 19 — Pre-compute All Drug-Disease Pairs](#step-19--pre-compute-all-drug-disease-pairs)
   - [Step 20 — Build SQL Database](#step-20--build-sql-database)
   - [Step 21 — Build Mapping Database](#step-21--build-mapping-database)
+  - [Step 22 — Validate Database](#step-22--validate-database)
 - [Output Database](#output-database)
 - [Contact](#contact)
 
@@ -77,6 +79,9 @@ Edit `config.yaml` before running the pipeline. Key parameters you may need to a
 | `ENSEMBLE` | `GPU_IDS` | GPU IDs for ensemble training |
 | `SPLIT` | `TEST_SIZE` | Fraction of data reserved for test set (default: 0.1) |
 | `PARALLEL_PRECOMPUTE` | `K` | Number of disease-set chunks for parallel pre-computation |
+| `PARALLEL_PRECOMPUTE` | `WORKERS` | CPU pool worker count for pre-computation (default: 60) |
+| `PARALLEL_PRECOMPUTE` | `GPU_THRESHOLD` | Diseases with ≥ this many reachable drugs (within `MAX_PATH` hops) are routed to GPU (default: 3000) |
+| `PARALLEL_PRECOMPUTE` | `GPU_IDS` | GPU device IDs for pre-computation (default: `[0, 1]`) |
 | `DATABASE` | `DATABASE_NAME` | Output SQLite database filename |
 
 > **Note:** The Biolink model version is **auto-detected** from the KGX archive's `content_metadata.json` during Step 2 and propagated to all downstream steps. No manual configuration is needed.
@@ -96,19 +101,48 @@ You need a DrugBank account to download `drugbank.xml` from [DrugBank Releases](
 
 ---
 
-## Running the Pipeline
+## Pre-flight Dry-Run
 
-Run all steps up to pre-computation:
+Before launching the pipeline, run the preflight check script to verify that all prerequisites are in place:
 
 ```bash
+conda activate xDTD_training_pipeline
+python scripts/pre_check.py
+```
+
+This performs ~60 checks including:
+
+| Category | What it checks |
+|----------|---------------|
+| **Conda environment** | All packages from `envs/xDTD_training_pipeline_env.yml` are installed; warns only if a version is **older** than the spec (newer is fine) |
+| **System resources** | CPU cores, RAM, GPU count and VRAM match `config.yaml` requirements |
+| **Configuration** | `config.yaml` is valid YAML with all required sections and keys |
+| **Manual downloads** | `gt_pairs_raw.tsv` and `drugbank.xml` are present in `data/` |
+| **KG JSONL** | `translator_kg/nodes.jsonl` and `translator_kg/edges.jsonl` exist under `data/` and are correctly formatted (required keys, `biolink:` prefixes) |
+| **API connectivity** | Node Normalization and DrugMechDB endpoints are reachable |
+| **Disk space** | At least 100 GB free on the working partition |
+
+Exit code `0` means all checks pass; non-zero means at least one critical check failed. Fix any reported issues before starting the pipeline.
+
+---
+
+## Running the Pipeline
+
+Run the [pre-flight dry-run](#pre-flight-dry-run) first, then launch the full pipeline:
+
+```bash
+python scripts/pre_check.py          # verify prerequisites
 nohup snakemake --cores 16 -s Run_Pipeline.smk targets &
 ```
 
-> **Note:** Step 19 (pre-computation) runs in the background. Once it finishes, run the final two database-building steps separately:
+The `targets` rule runs all 22 steps end-to-end, including database building (Steps 20–21) and validation (Step 22). Step 22 exits non-zero if any check fails, preventing deployment of a broken database.
+
+To re-run individual steps (e.g. after a failure or config change), here are the samples:
 
 ```bash
-nohup snakemake --cores 16 -s Run_Pipeline.smk step20_build_sql_database &
-nohup snakemake --cores 16 -s Run_Pipeline.smk step21_build_mapping_database &
+snakemake --cores 16 -s Run_Pipeline.smk step20_build_sql_database
+snakemake --cores 16 -s Run_Pipeline.smk step21_build_mapping_database
+snakemake --cores 16 -s Run_Pipeline.smk step22_validate_database
 ```
 
 ---
@@ -118,6 +152,7 @@ nohup snakemake --cores 16 -s Run_Pipeline.smk step21_build_mapping_database &
 ### Step 1 &mdash; Download Data
 
 Downloads all required external datasets:
+
 - **DrugMechDB**: `indication_paths.yaml` from [DrugMechDB](https://github.com/SuLab/DrugMechDB) (curated drug mechanism paths)
 - **Translator KG**: `nodes.jsonl` and `edges.jsonl` from the Translator knowledge graph archive
 - **Drug/Disease Lists**: drug and disease entity lists from [EveryCure datasets](https://huggingface.co/everycure) (`everycure/drug-list`, `everycure/disease-list`)
@@ -127,6 +162,7 @@ Downloads all required external datasets:
 ### Step 2 &mdash; Process Translator KG
 
 Parses the raw translator KG JSONL files (`nodes.jsonl`, `edges.jsonl`) and converts them into tab-separated graph files:
+
 - `graph_edges.txt` &mdash; all edges with subject, object, predicate
 - `all_graph_nodes_info.txt` &mdash; node metadata (id, name, category)
 - `biolink_version.txt` &mdash; auto-detected Biolink model version from KGX `content_metadata.json` (used by downstream steps)
@@ -134,6 +170,7 @@ Parses the raw translator KG JSONL files (`nodes.jsonl`, `edges.jsonl`) and conv
 ### Step 3 &mdash; Filter Graph Nodes and Edges
 
 Filters the full graph to remove:
+
 - Nodes with categories not relevant to drug treatment prediction (e.g. `biolink:Cell`, `biolink:AnatomicalEntity`, etc.)
 - Edges whose knowledge sources are entirely within the `REMOVE_KNOWLEDGE_SOURCES` list (default: keep all)
 - Redundant edges based on Biolink predicate hierarchy (more specific predicates subsume ancestors)
@@ -147,6 +184,7 @@ Processes the raw drug and disease entity lists, filtering to only include entit
 ### Step 5 &mdash; Convert Ground Truth Pairs
 
 Converts the raw ground truth file (`gt_pairs_raw.tsv`) into the pipeline's standard format by:
+
 - Normalizing CURIEs via the [Node Normalization API](https://nodenormalization-sri.renci.org/)
 - Separating indications (y=1) as TP pairs and contraindications (y=0) as TN pairs
 - Filtering to entities present in the KG
@@ -157,6 +195,7 @@ Outputs: `tp_pairs.txt` (true positives) and `tn_pairs.txt` (true negatives).
 ### Step 6 &mdash; Preprocess Data
 
 Generates core data structures for model training:
+
 - `entity2freq.txt`, `relation2freq.txt`, `type2freq.txt` &mdash; frequency mappings
 - `adj_list.pkl` &mdash; adjacency list representation of the graph
 - `entity2typeid.pkl` &mdash; entity-to-type mapping
@@ -165,6 +204,7 @@ Generates core data structures for model training:
 ### Step 7 &mdash; Process DrugBank Action Descriptions
 
 Parses `drugbank.xml` and the translator KG `nodes.jsonl` to extract drug-gene-action relationships. Outputs:
+
 - `drugbank_dict.pkl` &mdash; DrugBank drug-target dictionary
 - `drugbank_mapping.txt` &mdash; identifier mapping between DrugBank and the KG
 - `p_expert_paths.txt` &mdash; expert paths derived from DrugBank
@@ -174,24 +214,28 @@ Parses `drugbank.xml` and the translator KG `nodes.jsonl` to extract drug-gene-a
 ### Step 8 &mdash; Integrate DrugBank Data with MolePro Data
 
 Combines the DrugBank-derived expert paths with additional drug-gene data from MolePro to produce:
+
 - `all_drugs.txt` &mdash; consolidated drug list
 - `p_expert_paths_combined.txt` &mdash; merged expert paths from all sources
 
 ### Step 9 &mdash; Check Reachable Paths
 
 Checks whether 3-hop reachable paths exist between each true positive drug-disease pair through intermediate genes. Produces:
+
 - `reachable_expert_paths_max3.txt` &mdash; expert paths that are reachable in the graph
 - `reachable_tp_pairs_max3.txt` / `unreachable_tp_pairs_max3.txt` &mdash; reachable/unreachable pair splits
 
 ### Step 10 &mdash; Generate Expert Paths
 
 Generates expert demonstration paths for reinforcement learning training:
+
 - Raw, filtered, translated, and relation-entity formats of expert paths
 - Used as demonstrations for the Actor-Critic pre-training
 
 ### Step 11 &mdash; Split Train / Test
 
 Splits the drug-disease pairs into training (90%) and test (10%) sets using drug-stratified splitting:
+
 - TP pairs separated into "in expert" and "not in expert" groups, each split independently to preserve expert-path proportionality
 - Sources (drugs) that appear only once are forced into the training set
 - Stratified splitting ensures **every drug in the test set also appears in the training set**
@@ -201,12 +245,14 @@ Splits the drug-disease pairs into training (90%) and test (10%) sets using drug
 ### Step 12 &mdash; Generate Node2Vec Embeddings
 
 Generates 512-dimensional Node2Vec entity embeddings using [GRAPE/ensmallen](https://github.com/AnacletoLAB/ensmallen) (Rust) for fast random walk generation and [gensim](https://radimrehurek.com/gensim/) Word2Vec for training:
+
 - Drug-disease edges are removed to prevent label leakage
 - Default: walk_length=30, walks_per_node=10, p=1.0, q=1.0
 
 ### Step 13 &mdash; Train XGBoost Ensemble
 
 Trains a 3-shard XGBoost ensemble for 3-class drug-disease prediction (true positive, true negative, unknown):
+
 - Each shard uses different replacement-based synthetic negatives (2 drug + 2 disease replacements per positive pair)
 - Hyperparameter optimization via [scikit-optimize](https://scikit-optimize.github.io/) Gaussian Process (20 calls per shard)
 - Inner StratifiedShuffleSplit (10%) for HPO evaluation
@@ -215,8 +261,9 @@ Trains a 3-shard XGBoost ensemble for 3-class drug-disease prediction (true posi
 - Also saves `entity_embeddings.npy` for downstream RL pipeline compatibility
 
 After training, generates an evaluation report (`reports/evaluation_report.md`) with:
-- Classification metrics (3-class and renormalized 2-class)
-- Ranking metrics (MRR, Hit@K, Recall@N)
+
+- Classification metrics (renormalized 2-class)
+- Ranking metrics (MRR, Hit@K, Recall@N), computed from the raw 3-class `P(TP)` score
 - Visualization plots (treat score distribution, precision-recall curve, ranking performance)
 
 ### Step 14 &mdash; Generate Expert Path Transitions
@@ -230,6 +277,7 @@ Pre-trains the Actor-Critic (AC) model on expert demonstration paths. The actor 
 ### Step 16 &mdash; Train ADAC Model
 
 Trains the Adversarial Actor-Critic (ADAC) model with:
+
 - Warm-start from pre-trained AC weights
 - Discriminator and meta-discriminator for adversarial imitation learning
 - Configurable entropy weight, learning rates, and rollout count
@@ -244,7 +292,14 @@ Splits the disease list into K chunks for parallel pre-computation, and identifi
 
 ### Step 19 &mdash; Pre-compute All Drug-Disease Pairs
 
-Launches K parallel processes to pre-compute prediction scores and explanation paths for all drug-disease pair combinations. Each process handles one disease chunk. **This step runs in the background.**
+This step first pre-computes disease complexity (candidate drug counts per disease), then launches a **coordinator** that routes diseases to GPU or CPU workers based on complexity:
+
+1. **Disease complexity analysis** &mdash; for each disease, counts how many of the ~5,000 drug nodes are reachable within `MAX_PATH` hops (default: 3) in the KG. Diseases with ≥ `GPU_THRESHOLD` reachable drugs (default: 3000) are flagged as "heavy" because they require many path computations
+2. **GPU workers** (`gpu_rescue.py`) &mdash; heavy diseases are dispatched to one worker per GPU using a shared dynamic queue. Workers share a KG cache directory to avoid redundant loading
+3. **CPU pool** (`run_xDTD_pool.py`) &mdash; lighter diseases are handled by a configurable multi-process pool (set via `PARALLEL_PRECOMPUTE.WORKERS`)
+4. **Deduplication** &mdash; both GPU and CPU workers append to a shared `completed.txt`; diseases already computed are skipped on restart, making the step **crash-resilient and resumable**
+
+**This step runs in the background.**
 
 ### Step 20 &mdash; Build SQL Database
 
@@ -266,11 +321,26 @@ Reads the translator KG JSONL files and adds two mapping tables to the existing 
 
 These tables enable looking up KG node/edge metadata when interpreting predicted paths.
 
+### Step 22 &mdash; Validate Database
+
+Runs automated integrity checks on the final SQLite database (30 checks total):
+
+| Check Group | What it verifies |
+|-------------|-----------------|
+| **Schema** | All 4 required tables exist with correct columns |
+| **Prediction scores** | Table is non-empty; `tn_score + tp_score + unknown_score ≈ 1.0` for every row |
+| **Path results** | Table is non-empty; paths are valid JSON arrays |
+| **Node mapping** | No missing CURIEs, no empty names; row count matches `nodes.jsonl` |
+| **Edge mapping** | No missing CURIEs, no empty names; row count matches `edges.jsonl` |
+| **Attribute completeness** | Sample of 50+ nodes and edges checked — all attributes from the original KG JSONL files are preserved in `extra_attributes` JSON (future-proof: handles new attributes in later KG versions automatically) |
+
+The step fails (non-zero exit) if any check fails, preventing deployment of a broken database.
+
 ---
 
 ## Output Database
 
-The final database (e.g. `ExplainableDTD_v1.0-tier0-20260621-all_with_paths.db`) contains four tables:
+The final database (configured as `DATABASE.DATABASE_NAME` in `config.yaml`, e.g. `ExplainableDTD_v1.0-tier0-20260928-all_with_paths.db`) contains four tables:
 
 | Table | Records | Purpose |
 |-------|---------|---------|
@@ -283,4 +353,4 @@ The final database (e.g. `ExplainableDTD_v1.0-tier0-20260621-all_with_paths.db`)
 
 ## Contact
 
-If you have any questions or need help, please contact @chunyuma.
+If you have any questions or need help, please contact [@chunyuma](https://github.com/chunyuma).

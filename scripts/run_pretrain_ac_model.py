@@ -14,7 +14,7 @@ from knowledge_graph import KnowledgeGraph
 from kg_env import KGEnvironment
 from models import PreActorCritic
 from random import sample
-from hummingbird.ml import convert
+from xgb_ensemble import convert_to_pytorch
 
 ## Import Personal Packages
 pathlist = os.getcwd().split(os.path.sep)
@@ -28,7 +28,7 @@ def pretrain(args):
     ## ── Read pre-train model ───────────────────────────────────────────────────
     pretrain_model = joblib.load(args.pretrain_model_path)
     ## ── Convert sklearn model to pytorch ───────────────────────────────────────
-    pretrain_model = convert(pretrain_model, 'pytorch')
+    pretrain_model = convert_to_pytorch(pretrain_model, logger=args.logger)
     if args.use_gpu is True:
         pretrain_model.to(f"cuda:{args.gpu}")
     env = KGEnvironment(args, pretrain_model, kg, max_path_len=args.max_path, state_pre_history=args.state_history)

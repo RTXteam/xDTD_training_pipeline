@@ -5,7 +5,7 @@ DRUGMECHDBINFO:
 
 # ── Translator KG settings ────────────────────────────────────────────────
 TRANSLATOR_KG:
-  DOWNLOAD_URL: "https://kgx-storage.ci.transltr.io/releases/translator_kg/2026_06_21/translator_kg.tar.zst"
+  DOWNLOAD_URL: "https://kgx-storage.ci.transltr.io/releases/translator_kg/latest/translator_kg.tar.zst"
   NODES_JSONL: "translator_kg/nodes.jsonl"
   EDGES_JSONL: "translator_kg/edges.jsonl"
 
@@ -37,7 +37,7 @@ MODELINFO:
     MAX_PATH: 3
     BUCKET_INTERVAL: 50
     SEED: 1023
-    GPU: 3
+    GPU: 0
     STATE_HISTORY: 2
     LEARNING_RATE: 0.0005
     EXPERT_PATH_PROCESS: 180
@@ -73,10 +73,16 @@ SPLIT:
 # ── Parallel precompute settings ───────────────────────────────────────────
 PARALLEL_PRECOMPUTE:
   K: 100
+  WORKERS: 60
   N_drugs: 150
   N_paths: 50
-  BATCH_SIZE: 200
+  BATCH_SIZE: 2000
+  # GPU routing: diseases with more candidate drugs than this go to GPU
+  GPU_THRESHOLD: 3000
+  GPU_WORKERS_PER_DEVICE: 1
+  GPU_IDS: [0,1]
+  GPU_BATCH_SIZE: 2000
 
 # ── Database settings ──────────────────────────────────────────────────────
 DATABASE:
-  DATABASE_NAME: 'ExplainableDTD_v1.0-tier0-20260621-all_with_paths.db'
+  DATABASE_NAME: 'ExplainableDTD_v1.0-tier0-20260928-all_with_paths.db'

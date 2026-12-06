@@ -10,7 +10,7 @@ import joblib
 import numpy as np
 import polars as pl
 import torch
-from hummingbird.ml import convert
+from xgb_ensemble import convert_to_pytorch
 from knowledge_graph import KnowledgeGraph
 from kg_env import KGEnvironment
 from models import DiscriminatorActorCritic
@@ -28,7 +28,7 @@ def evaluate_model(args):
     ## ── Read pre-train model ───────────────────────────────────────────────────
     pretrain_model = joblib.load(args.pretrain_model_path)
     ## ── Convert sklearn model to pytorch ───────────────────────────────────────
-    pretrain_model = convert(pretrain_model, 'pytorch')
+    pretrain_model = convert_to_pytorch(pretrain_model, logger=args.logger)
     if args.use_gpu is True:
         pretrain_model.to(f"cuda:{args.gpu}")
     env = KGEnvironment(args, pretrain_model, kg, max_path_len=args.max_path, state_pre_history=args.state_history)
@@ -57,7 +57,7 @@ def evaluate_model(args):
     best_recall = 0
     best_precision = 0
     best_hr = 0
-    sorted_model_files = sorted(glob(os.path.join(args.policy_net_folder,'*')),key=lambda path: int(os.path.basename(path).split('.')[0].replace('policy_model_epoch','')))
+    sorted_model_files = sorted(glob(os.path.join(args.policy_net_folder, 'policy_model_epoch*.pt')),key=lambda path: int(os.path.basename(path).split('.')[0].replace('policy_model_epoch','')))
     for path in sorted_model_files:
         this_epoch = os.path.basename(path).split('.')[0].split('_')[-1]
         args.logger.info(f"Evaluating the model from {this_epoch}")

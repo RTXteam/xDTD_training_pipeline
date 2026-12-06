@@ -19,6 +19,9 @@ configfile: "./config.yaml"
 ## Import Python standard libraries
 import os, sys
 
+## PyTorch CUDA allocator: use expandable segments to prevent OOM from memory fragmentation
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+
 ## Define Global Variables
 CURRENT_PATH = os.getcwd()
 _MAX_PATH = str(config['MODELINFO']['PARAMS']['MAX_PATH'])
@@ -94,7 +97,9 @@ rule targets:
         ancient(os.path.join(CURRENT_PATH, "data", "filtered_drug_nodes_for_precomputation.pkl")),
         ancient(os.path.join(CURRENT_PATH, "results", "step19_done.txt")),
         ancient(os.path.join(CURRENT_PATH, config['DATABASE']['DATABASE_NAME'])),
-        ancient(os.path.join(CURRENT_PATH, "results", "step22_done.txt"))
+        ancient(os.path.join(CURRENT_PATH, "results", "step22_done.txt")),
+        # ── Database validation ────────────────────────────────
+        ancient(os.path.join(CURRENT_PATH, "results", "step23_validation_passed.txt"))
 
 
 ## ═══════════════════════════════════════════════════════════════════════════════
@@ -658,10 +663,37 @@ rule step18_split_disease_into_K_pieces:
                               --K {params.K}
         """
 
-rule step19_precompute_all_drug_disease_pairs_in_parallel:
-    """Launch K parallel processes to precompute prediction scores and paths."""
+rule step19_precompute_disease_complexity:
+    """Pre-compute candidate drug counts to decide GPU vs CPU routing."""
     input:
-        script = ancient(os.path.join(CURRENT_PATH, "scripts", "run_xDTD.py")),
+        script = ancient(os.path.join(CURRENT_PATH, "scripts", "precompute_disease_complexity.py")),
+        data_dir = ancient(os.path.join(CURRENT_PATH, "data")),
+        model_dir = ancient(os.path.join(CURRENT_PATH, "models")),
+        disease_set1 = ancient(os.path.join(CURRENT_PATH, "data", "disease_sets", "disease_set1.txt")),
+    output:
+        os.path.join(CURRENT_PATH, "data", "disease_complexity.tsv")
+    params:
+        disease_dir = os.path.join(CURRENT_PATH, "data", "disease_sets"),
+        cutoff = config['MODELINFO']['PARAMS']['MAX_PATH'],
+        gpu_threshold = config['PARALLEL_PRECOMPUTE'].get('GPU_THRESHOLD', 3000)
+    shell:
+        """
+        python {input.script} --disease_dir {params.disease_dir} \
+                              --data_path {input.data_dir} \
+                              --model_path {input.model_dir} \
+                              --output {output} \
+                              --cutoff {params.cutoff} \
+                              --gpu_threshold {params.gpu_threshold}
+        """
+
+
+rule step19_precompute_all_drug_disease_pairs_in_parallel:
+    """Launch coordinator to route heavy diseases to GPU, rest to CPU pool."""
+    input:
+        coordinator = ancient(os.path.join(CURRENT_PATH, "scripts", "run_xDTD_coordinator.py")),
+        pool_script = ancient(os.path.join(CURRENT_PATH, "scripts", "run_xDTD_pool.py")),
+        gpu_script = ancient(os.path.join(CURRENT_PATH, "scripts", "gpu_rescue.py")),
+        complexity = ancient(os.path.join(CURRENT_PATH, "data", "disease_complexity.tsv")),
         data_dir = ancient(os.path.join(CURRENT_PATH, "data")),
         ddp_model = ancient(os.path.join(CURRENT_PATH, "models", "xgboost_model_3class", "xgboost_model.pt")),
         moa_model = ancient(os.path.join(CURRENT_PATH, "models", "ADAC_model", "policy_net", "best_moa_model.pt")),
@@ -672,7 +704,7 @@ rule step19_precompute_all_drug_disease_pairs_in_parallel:
         touch(os.path.join(CURRENT_PATH, "results", "step19_done.txt"))
     params:
         out_dir = os.path.join(CURRENT_PATH, 'results'),
-        K = config['PARALLEL_PRECOMPUTE']['K'],
+        cpu_workers = config['PARALLEL_PRECOMPUTE'].get('WORKERS', 80),
         N_drugs = config['PARALLEL_PRECOMPUTE']['N_drugs'],
         N_paths = config['PARALLEL_PRECOMPUTE']['N_paths'],
         batch_size = config['PARALLEL_PRECOMPUTE']['BATCH_SIZE'],
@@ -680,36 +712,50 @@ rule step19_precompute_all_drug_disease_pairs_in_parallel:
         bandwidth = config['MODELINFO']['PARAMS']['BANDWIDTH'],
         bucket_interval = config['MODELINFO']['PARAMS']['BUCKET_INTERVAL'],
         state_history = config['MODELINFO']['PARAMS']['STATE_HISTORY'],
-        threshold = 0.3
+        threshold = 0.3,
+        gpu_threshold = config['PARALLEL_PRECOMPUTE'].get('GPU_THRESHOLD', 3000),
+        gpu_ids = config['PARALLEL_PRECOMPUTE'].get('GPU_IDS', [0,1]),
+        gpu_batch_size = config['PARALLEL_PRECOMPUTE'].get('GPU_BATCH_SIZE', 2000),
     run:
         import subprocess
-        script = str(input.script)
         data_dir = str(input.data_dir)
         model_dir = str(input.model_dir)
         out_dir = str(params.out_dir)
         log_dir = os.path.join(out_dir, "process_logs")
         os.makedirs(log_dir, exist_ok=True)
-        for index in range(int(params.K)):
-            idx = index + 1
-            cmd = [
-                "python", script,
-                "--log_name", "run_xDTD_" + str(idx) + ".log",
-                "--data_path", data_dir,
-                "--model_path", model_dir,
-                "--disease_set", os.path.join(data_dir, "disease_sets", "disease_set" + str(idx) + ".txt"),
-                "--out_dir", out_dir,
-                "--N_drugs", str(params.N_drugs),
-                "--N_paths", str(params.N_paths),
-                "--batch_size", str(params.batch_size),
-                "--max_path", str(params.max_path),
-                "--bandwidth", str(params.bandwidth),
-                "--bucket_interval", str(params.bucket_interval),
-                "--state_history", str(params.state_history),
-                "--threshold", str(params.threshold),
-            ]
-            stdout_f = open(os.path.join(log_dir, "run_xDTD_" + str(idx) + ".stdout"), "w")
-            stderr_f = open(os.path.join(log_dir, "run_xDTD_" + str(idx) + ".stderr"), "w")
-            subprocess.Popen(cmd, start_new_session=True, stdout=stdout_f, stderr=stderr_f)
+
+        cmd = [
+            "python", str(input.coordinator),
+            "--disease_dir", os.path.join(data_dir, "disease_sets"),
+            "--out_dir", out_dir,
+            "--data_path", data_dir,
+            "--model_path", model_dir,
+            "--complexity_file", str(input.complexity),
+            "--N_drugs", str(params.N_drugs),
+            "--N_paths", str(params.N_paths),
+            "--batch_size", str(params.batch_size),
+            "--max_path", str(params.max_path),
+            "--bandwidth", str(params.bandwidth),
+            "--bucket_interval", str(params.bucket_interval),
+            "--state_history", str(params.state_history),
+            "--threshold", str(params.threshold),
+            "--cpu_workers", str(params.cpu_workers),
+            "--gpu_threshold", str(params.gpu_threshold),
+            "--gpu_ids", *[str(g) for g in params.gpu_ids],
+            "--gpu_batch_size", str(params.gpu_batch_size),
+        ]
+
+        stdout_f = open(os.path.join(log_dir, "coordinator.stdout"), "w")
+        stderr_f = open(os.path.join(log_dir, "coordinator.stderr"), "w")
+        p = subprocess.Popen(cmd, stdout=stdout_f, stderr=stderr_f)
+        rc = p.wait()
+        stdout_f.close()
+        stderr_f.close()
+        if rc != 0:
+            raise RuntimeError(
+                f"Step 19 coordinator failed (exit code {rc}). "
+                f"Check {log_dir}/coordinator.stderr for details."
+            )
 
 rule step20_build_sql_database:
     """Build the prediction score + path result SQLite database."""
@@ -751,4 +797,23 @@ rule step21_build_mapping_database:
                               --edges_jsonl {input.edges_jsonl} \
                               --database_name {input.database_name} \
                               --outdir {params.outdir}
+        """
+
+rule step22_validate_database:
+    """Validate the final database: CURIEs, names, and KG attribute completeness."""
+    input:
+        script = ancient(os.path.join(CURRENT_PATH, "scripts", "validate_database.py")),
+        database = ancient(os.path.join(CURRENT_PATH, config['DATABASE']['DATABASE_NAME'])),
+        graph_nodes = ancient(os.path.join(CURRENT_PATH, "data", 'filtered_graph_nodes_info.txt')),
+        nodes_jsonl = ancient(os.path.join(CURRENT_PATH, "data", config['TRANSLATOR_KG']['NODES_JSONL'])),
+        edges_jsonl = ancient(os.path.join(CURRENT_PATH, "data", config['TRANSLATOR_KG']['EDGES_JSONL'])),
+        mapping_done = ancient(os.path.join(CURRENT_PATH, "results", "step22_done.txt"))
+    output:
+        touch(os.path.join(CURRENT_PATH, "results", "step23_validation_passed.txt"))
+    shell:
+        """
+        python {input.script} --database {input.database} \
+                              --graph_nodes {input.graph_nodes} \
+                              --nodes_jsonl {input.nodes_jsonl} \
+                              --edges_jsonl {input.edges_jsonl}
         """

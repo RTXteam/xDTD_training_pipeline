@@ -797,8 +797,23 @@ def check_curie_available(logger, curie: str, available_curies_dict: dict):
     return [False, None]
 
 
-def id_to_name(curie: str):
+def id_to_name(curie: str, _name_cache: dict = None):
+    """Look up a human-readable name for a CURIE.
+
+    If *_name_cache* is provided (a dict mapping curie → name loaded from
+    the KG source), it is used directly — no API call is made.  Otherwise
+    falls back to the Node Normalization API.
+
+    Returns the name string, or None (Python None, not the string "None")
+    when no name can be resolved.
+    """
     if curie is None:
-        return str(None)
+        return None
+
+    if _name_cache is not None:
+        return _name_cache.get(curie)
+
     info = get_node_norm_info(curie)
-    return str(info['preferred_name'] if info else None)
+    if info is None:
+        return None
+    return info.get('preferred_name')
