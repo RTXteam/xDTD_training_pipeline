@@ -69,6 +69,7 @@ ENSEMBLE:
 # ── Train/test split settings (single fold, 90/10) ──────────────────────
 SPLIT:
   TEST_SIZE: 0.1
+  VAL_SIZE: 0.1
 
 # ── Parallel precompute settings ───────────────────────────────────────────
 PARALLEL_PRECOMPUTE:

@@ -31,7 +31,7 @@ def normalize_and_filter(df, id_col, name_col, kg_node_ids, biolink_version, log
     """
     curies = df[id_col].drop_nulls().unique().to_list()
     logger.info(f"Batch-normalizing {len(curies)} unique CURIEs")
-    utils.batch_normalize_curies(curies)
+    utils.batch_normalize_curies(curies, logger=logger)
 
     rows = []
     dropped_norm = 0

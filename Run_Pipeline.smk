@@ -56,6 +56,8 @@ rule targets:
         # ── Drug/disease lists & ground truth ──────────────────
         ancient(os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'drug_list.txt')),
         ancient(os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'disease_list.txt')),
+        ancient(os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'drug_list_augmented.txt')),
+        ancient(os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'disease_list_augmented.txt')),
         ancient(os.path.join(CURRENT_PATH, "data", config['GROUND_TRUTH_PAIRS']['DIR'], 'tp_pairs.txt')),
         ancient(os.path.join(CURRENT_PATH, "data", config['GROUND_TRUTH_PAIRS']['DIR'], 'tn_pairs.txt')),
         # ── Preprocessing ──────────────────────────────────────
@@ -106,38 +108,101 @@ rule targets:
 ## Steps 1-6: Data download, KG processing, GT, preprocessing
 ## ═══════════════════════════════════════════════════════════════════════════════
 
+## ── Step 1 file paths ──────────────────────────────────────────────────────
+DRUGMECHDB_FILE = os.path.join(CURRENT_PATH, "data", config['DRUGMECHDBINFO']['DRUGMECHDB_PATH'])
+KG_FILES = [
+    os.path.join(CURRENT_PATH, "data", config['TRANSLATOR_KG']['NODES_JSONL']),
+    os.path.join(CURRENT_PATH, "data", config['TRANSLATOR_KG']['EDGES_JSONL']),
+]
+DRUG_LIST_RAW = os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'],
+                             config['DRUG_DISEASE_LIST']['DRUG_FILE'])
+DISEASE_LIST_RAW = os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'],
+                                config['DRUG_DISEASE_LIST']['DISEASE_FILE'])
+MISSING_KG_FILES = [f for f in KG_FILES if not os.path.exists(f)]
+
+HF_TO_TSV = ("import sys; from datasets import load_dataset; "
+             "load_dataset(sys.argv[1])['train'].to_csv(sys.argv[2], sep='\\t', index=False)")
+
+
 rule step1_download_data:
-    """Download DrugMechDB, Translator KG, and drug/disease lists."""
-    output:
-        os.path.join(CURRENT_PATH, "data", config['DRUGMECHDBINFO']['DRUGMECHDB_PATH']),
-        os.path.join(CURRENT_PATH, "data", config['TRANSLATOR_KG']['NODES_JSONL']),
-        os.path.join(CURRENT_PATH, "data", config['TRANSLATOR_KG']['EDGES_JSONL']),
-        os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], config['DRUG_DISEASE_LIST']['DRUG_FILE']),
-        os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], config['DRUG_DISEASE_LIST']['DISEASE_FILE'])
-    params:
-        drugmechdb_link = config['DRUGMECHDBINFO']['LINK'],
-        drugmechdb_path = config['DRUGMECHDBINFO']['DRUGMECHDB_PATH'],
-        translator_kg_url = config['TRANSLATOR_KG']['DOWNLOAD_URL'],
-        dd_dir = config['DRUG_DISEASE_LIST']['DIR'],
-        drug_ds = config['DRUG_DISEASE_LIST']['DRUG_DATASET'],
-        drug_file = config['DRUG_DISEASE_LIST']['DRUG_FILE'],
-        disease_ds = config['DRUG_DISEASE_LIST']['DISEASE_DATASET'],
-        disease_file = config['DRUG_DISEASE_LIST']['DISEASE_FILE']
-    run:
-        # ── Download DrugMechDB ───────────────────────────────────────
-        shell("curl {params.drugmechdb_link}/{params.drugmechdb_path} -o ./data/{params.drugmechdb_path}"),
-        # ── Download Translator KG ────────────────────────────────────
-        shell("mkdir -p ./data/translator_kg"),
-        shell("wget -O ./data/translator_kg.tar.zst {params.translator_kg_url}"),
-        shell("tar -I zstd -xf ./data/translator_kg.tar.zst -C ./data/translator_kg/"),
-        shell("rm -f ./data/translator_kg.tar.zst"),
-        # ── Download Drug-Disease Lists from HuggingFace ──────────────
-        import subprocess, sys
-        dd_dir = os.path.join("data", config['DRUG_DISEASE_LIST']['DIR'])
-        os.makedirs(dd_dir, exist_ok=True)
-        _dl_script = "import sys; from datasets import load_dataset; load_dataset(sys.argv[1])['train'].to_csv(sys.argv[2], sep='\\t', index=False)"
-        subprocess.run([sys.executable, "-c", _dl_script, config['DRUG_DISEASE_LIST']['DRUG_DATASET'], os.path.join(dd_dir, config['DRUG_DISEASE_LIST']['DRUG_FILE'])], check=True)
-        subprocess.run([sys.executable, "-c", _dl_script, config['DRUG_DISEASE_LIST']['DISEASE_DATASET'], os.path.join(dd_dir, config['DRUG_DISEASE_LIST']['DISEASE_FILE'])], check=True)
+    """Aggregator: require every Step 1 file. Only missing ones are downloaded."""
+    input:
+        DRUGMECHDB_FILE, *KG_FILES, DRUG_LIST_RAW, DISEASE_LIST_RAW
+
+
+if not os.path.exists(DRUGMECHDB_FILE):
+    rule step1_download_drugmechdb:
+        """Download DrugMechDB indication paths."""
+        output:
+            DRUGMECHDB_FILE
+        params:
+            url = config['DRUGMECHDBINFO']['LINK'] + '/' + config['DRUGMECHDBINFO']['DRUGMECHDB_PATH']
+        shell:
+            """
+            curl -fL {params.url} -o {output}.part && mv {output}.part {output}
+            """
+
+
+if MISSING_KG_FILES:
+    rule step1_download_translator_kg:
+        """Download and extract the Translator KG, keeping any file already present."""
+        output:
+            MISSING_KG_FILES
+        params:
+            url = config['TRANSLATOR_KG']['DOWNLOAD_URL'],
+            kg_dir = os.path.join(CURRENT_PATH, "data", "translator_kg")
+        shell:
+            """
+            set -e
+            mkdir -p {params.kg_dir}
+            tmp_dir=$(mktemp -d {params.kg_dir}/.download_XXXXXX)
+            trap 'rm -rf "$tmp_dir"' EXIT
+            wget -O "$tmp_dir/translator_kg.tar.zst" {params.url}
+            tar -I zstd -xf "$tmp_dir/translator_kg.tar.zst" -C "$tmp_dir"
+            rm -f "$tmp_dir/translator_kg.tar.zst"
+            # Move only files that are not already in place.
+            cd "$tmp_dir"
+            find . -type f | while read -r extracted; do
+                target="{params.kg_dir}/${{extracted#./}}"
+                if [ -e "$target" ]; then
+                    echo "Keeping existing $target"
+                else
+                    mkdir -p "$(dirname "$target")"
+                    mv "$extracted" "$target"
+                fi
+            done
+            """
+
+
+if not os.path.exists(DRUG_LIST_RAW):
+    rule step1_download_drug_list:
+        """Download the EveryCure drug list from HuggingFace."""
+        output:
+            DRUG_LIST_RAW
+        params:
+            dataset = config['DRUG_DISEASE_LIST']['DRUG_DATASET'],
+            script = HF_TO_TSV
+        shell:
+            """
+            python -c '{params.script}' {params.dataset} {output}.part \
+                && mv {output}.part {output}
+            """
+
+
+if not os.path.exists(DISEASE_LIST_RAW):
+    rule step1_download_disease_list:
+        """Download the EveryCure disease list from HuggingFace."""
+        output:
+            DISEASE_LIST_RAW
+        params:
+            dataset = config['DRUG_DISEASE_LIST']['DISEASE_DATASET'],
+            script = HF_TO_TSV
+        shell:
+            """
+            python -c '{params.script}' {params.dataset} {output}.part \
+                && mv {output}.part {output}
+            """
+
 
 rule step2_process_translator_kg:
     """Parse raw KG JSONL → graph_edges.txt, all_graph_nodes_info.txt."""
@@ -205,12 +270,16 @@ rule step5_convert_ground_truth:
         biolink_version = ancient(os.path.join(CURRENT_PATH, "data", "biolink_version.txt"))
     output:
         os.path.join(CURRENT_PATH, "data", config['GROUND_TRUTH_PAIRS']['DIR'], 'tp_pairs.txt'),
-        os.path.join(CURRENT_PATH, "data", config['GROUND_TRUTH_PAIRS']['DIR'], 'tn_pairs.txt')
+        os.path.join(CURRENT_PATH, "data", config['GROUND_TRUTH_PAIRS']['DIR'], 'tn_pairs.txt'),
+        drug_list_out = os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'drug_list_augmented.txt'),
+        disease_list_out = os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'disease_list_augmented.txt')
     shell:
         """
         biolink_ver=$(cat {CURRENT_PATH}/data/biolink_version.txt) && python {input.script} --ec_gt_file {input.ec_gt_file} \
                               --drug_list {input.drug_list} \
                               --disease_list {input.disease_list} \
+                              --drug_list_out {output.drug_list_out} \
+                              --disease_list_out {output.disease_list_out} \
                               --graph_nodes {input.graph_nodes} \
                               --biolink_version $biolink_ver \
                               --output_folder {CURRENT_PATH}/data/{config[GROUND_TRUTH_PAIRS][DIR]}
@@ -341,10 +410,12 @@ rule step11_split_data_train_test:
     output:
         os.path.join(CURRENT_PATH, "data", "pretrain_reward_shaping_model_train_val_test_data_3class", "train_pairs.txt"),
         os.path.join(CURRENT_PATH, "data", "pretrain_reward_shaping_model_train_val_test_data_3class", "test_pairs.txt"),
+        os.path.join(CURRENT_PATH, "data", 'RL_model_train_val_test_data', "val_pairs.txt"),
         os.path.join(CURRENT_PATH, "data", 'expert_path_files', "train_expert_demonstration_relation_entity_max" + _MAX_PATH + "_filtered.pkl"),
         os.path.join(CURRENT_PATH, "data", 'expert_path_files', "test_expert_demonstration_relation_entity_max" + _MAX_PATH + "_filtered.pkl")
     params:
         test_size = config['SPLIT']['TEST_SIZE'],
+        val_size = config['SPLIT']['VAL_SIZE'],
         seed = config['MODELINFO']['PARAMS']['SEED'],
         max_path = config['MODELINFO']['PARAMS']['MAX_PATH']
     shell:
@@ -359,6 +430,7 @@ rule step11_split_data_train_test:
                               --filtered_path_relation_entity {input.filtered_path_relation_entity} \
                               --max_path {params.max_path} \
                               --test_size {params.test_size} \
+                              --val_size {params.val_size} \
                               --seed {params.seed} \
                               --output_folder {CURRENT_PATH}/data
         """
@@ -418,8 +490,8 @@ rule step13_train_xgboost_ensemble:
         train_pairs = ancient(os.path.join(CURRENT_PATH, "data", "pretrain_reward_shaping_model_train_val_test_data_3class", "train_pairs.txt")),
         test_pairs = ancient(os.path.join(CURRENT_PATH, "data", "pretrain_reward_shaping_model_train_val_test_data_3class", "test_pairs.txt")),
         embeddings = ancient(os.path.join(CURRENT_PATH, "data", "node2vec_output", "node2vec_entity_embeddings.pkl")),
-        drug_list = ancient(os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'drug_list.txt')),
-        disease_list = ancient(os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'disease_list.txt'))
+        drug_list = ancient(os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'drug_list_augmented.txt')),
+        disease_list = ancient(os.path.join(CURRENT_PATH, "data", config['DRUG_DISEASE_LIST']['DIR'], 'disease_list_augmented.txt'))
     output:
         os.path.join(CURRENT_PATH, "models", "xgboost_model_3class", "xgboost_model.pt")
     params:
@@ -602,10 +674,13 @@ rule step17_select_best_model:
         script = ancient(os.path.join(CURRENT_PATH, "scripts", "select_best_moa_model.py")),
         data_dir = ancient(os.path.join(CURRENT_PATH, "data")),
         policy_net_folder_check = ancient(os.path.join(CURRENT_PATH, "models", "ADAC_model", "policy_net", "step17_training_done.flag")),
+        val_pairs = ancient(os.path.join(CURRENT_PATH, "data", 'RL_model_train_val_test_data', "val_pairs.txt")),
         pretrained_model = ancient(os.path.join(CURRENT_PATH, "models", "xgboost_model_3class", "xgboost_model.pt"))
     output:
         os.path.join(CURRENT_PATH, "models", "ADAC_model", "policy_net", "best_moa_model.pt")
     params:
+        eval_split = 'val',
+        selection_metric = 'mean',
         policy_net_folder = ancient(os.path.join(CURRENT_PATH, "models", "ADAC_model", "policy_net")),
         max_path = config['MODELINFO']['PARAMS']['MAX_PATH'],
         bandwidth = config['MODELINFO']['PARAMS']['BANDWIDTH'],
@@ -620,6 +695,8 @@ rule step17_select_best_model:
     shell:
         """
         python {input.script} --data_dir {input.data_dir} \
+                              --eval_split {params.eval_split} \
+                              --selection_metric {params.selection_metric} \
                               --policy_net_folder {params.policy_net_folder} \
                               --max_path {params.max_path} \
                               --bandwidth {params.bandwidth} \
@@ -674,16 +751,14 @@ rule step19_precompute_disease_complexity:
         os.path.join(CURRENT_PATH, "data", "disease_complexity.tsv")
     params:
         disease_dir = os.path.join(CURRENT_PATH, "data", "disease_sets"),
-        cutoff = config['MODELINFO']['PARAMS']['MAX_PATH'],
-        gpu_threshold = config['PARALLEL_PRECOMPUTE'].get('GPU_THRESHOLD', 3000)
+        cutoff = config['MODELINFO']['PARAMS']['MAX_PATH']
     shell:
         """
         python {input.script} --disease_dir {params.disease_dir} \
                               --data_path {input.data_dir} \
                               --model_path {input.model_dir} \
                               --output {output} \
-                              --cutoff {params.cutoff} \
-                              --gpu_threshold {params.gpu_threshold}
+                              --cutoff {params.cutoff}
         """
 
 
@@ -723,6 +798,8 @@ rule step19_precompute_all_drug_disease_pairs_in_parallel:
         out_dir = str(params.out_dir)
         log_dir = os.path.join(out_dir, "process_logs")
         os.makedirs(log_dir, exist_ok=True)
+
+        gpu_id_str = ' '.join(str(g) for g in params.gpu_ids)
 
         cmd = [
             "python", str(input.coordinator),
@@ -800,7 +877,8 @@ rule step21_build_mapping_database:
         """
 
 rule step22_validate_database:
-    """Validate the final database: CURIEs, names, and KG attribute completeness."""
+    """Validate the final database: schema, CURIEs, names, scores, and KG attributes
+    (50 nodes and 50 edges sampled evenly across each JSONL). Non-zero on any failure."""
     input:
         script = ancient(os.path.join(CURRENT_PATH, "scripts", "validate_database.py")),
         database = ancient(os.path.join(CURRENT_PATH, config['DATABASE']['DATABASE_NAME'])),

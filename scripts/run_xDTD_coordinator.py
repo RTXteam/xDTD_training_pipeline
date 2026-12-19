@@ -5,8 +5,11 @@ candidate drugs) and routes them to GPU workers. Lighter diseases go to the
 CPU pool.
 
 Both GPU and CPU workers write to the same results directory and share
-completed.txt, so whichever finishes first wins.
+completed.txt, so whichever finishes first wins. They also share one KG cache,
+which is built before any worker starts.
 
+Exits non-zero if any disease is still unprocessed at the end. Running it again
+processes only those diseases.
 """
 import argparse, os, sys, subprocess, signal, time, logging
 
@@ -23,6 +26,20 @@ def load_completed(completed_file):
         return set()
     with open(completed_file) as f:
         return {line.strip() for line in f if line.strip()}
+
+
+def load_done(out_dir, n_drugs):
+    """Diseases with a result: listed in completed.txt, or with a prediction file.
+
+    Same rule as run_xDTD_pool.py.
+    """
+    done = load_completed(os.path.join(out_dir, 'completed.txt'))
+    pred_dir = os.path.join(out_dir, 'prediction_scores')
+    prefix, suffix = f'top{n_drugs}drugs_', '.txt'
+    if os.path.isdir(pred_dir):
+        done |= {f[len(prefix):-len(suffix)] for f in os.listdir(pred_dir)
+                 if f.startswith(prefix) and f.endswith(suffix)}
+    return done
 
 
 def load_complexity(complexity_file):
@@ -75,7 +92,7 @@ def main():
     args = p.parse_args()
 
     completed_file = os.path.join(args.out_dir, 'completed.txt')
-    completed = load_completed(completed_file)
+    completed = load_done(args.out_dir, args.N_drugs)
     complexity = load_complexity(args.complexity_file)
     all_diseases = load_all_diseases(args.disease_dir)
 
@@ -95,7 +112,24 @@ def main():
         logger.info("All diseases already completed!")
         return
 
+    # Build the KG cache first: GPU workers read it as soon as they start
+    logger.info("Building the KG cache if needed...")
+    cache_log = os.path.join(args.out_dir, 'kg_cache_build.log')
+    with open(cache_log, 'w') as log:
+        ret = subprocess.call([
+            'python', 'scripts/run_xDTD_pool.py', '--build_cache_only',
+            '--disease_dir', args.disease_dir,
+            '--out_dir', args.out_dir,
+            '--data_path', args.data_path,
+            '--model_path', args.model_path,
+            '--log_name', args.log_name,
+        ], stdout=log, stderr=subprocess.STDOUT)
+    if ret != 0:
+        logger.error(f"Building the KG cache failed (exit={ret}). See {cache_log}")
+        sys.exit(1)
+
     processes = []
+    failed_workers = []
 
     # Launch GPU workers with a shared dynamic queue
     if gpu_diseases:
@@ -166,6 +200,8 @@ def main():
                 ret = proc.poll()
                 if ret is not None:
                     status = 'OK' if ret == 0 else f'FAILED (exit={ret})'
+                    if ret != 0:
+                        failed_workers.append(f"{label} {gpu_id}")
                     logger.info(f"{label} {gpu_id}: finished — {status}")
                     processes.remove((label, gpu_id, proc))
             if processes:
@@ -180,9 +216,26 @@ def main():
         for _, _, proc in processes:
             proc.wait(timeout=30)
 
-    final = len(load_completed(completed_file))
-    logger.info(f"All processes finished. {final} diseases completed total.")
+    # Judge success by the results, not by worker exit codes: the CPU pool also
+    # covers the GPU diseases, so a failed GPU worker may have lost nothing
+    done = load_done(args.out_dir, args.N_drugs)
+    missing = [d for d in all_diseases if d not in done]
+    logger.info(f"All processes finished. {len(all_diseases) - len(missing)} of "
+                f"{len(all_diseases)} diseases completed.")
+    if failed_workers:
+        logger.warning(f"Failed workers: {', '.join(failed_workers)}. See "
+                       f"gpu*_coordinator.log and {args.log_name}.stdout in "
+                       f"{args.out_dir}")
 
+    missing_file = os.path.join(args.out_dir, 'incomplete_diseases.txt')
+    if missing:
+        with open(missing_file, 'w') as f:
+            f.write('\n'.join(missing) + '\n')
+        logger.error(f"{len(missing)} diseases have no result, listed in "
+                     f"{missing_file}. Run this step again to process them.")
+        sys.exit(1)
+    if os.path.exists(missing_file):
+        os.remove(missing_file)
 
 
 if __name__ == '__main__':

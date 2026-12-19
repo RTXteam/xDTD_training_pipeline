@@ -23,6 +23,15 @@ sys.path.append(os.path.join(ROOTPath, 'scripts'))
 import utils
 
 
+def _selection_score(results, metric):
+    """Collapse the evaluation metrics into the single number used to rank
+    checkpoints. 'mean' keeps the original intent of "best overall" without
+    demanding that every metric improve at the same time."""
+    if metric == 'mean':
+        return (results['recall'] + results['precision'] + results['hr']) / 3.0
+    return results[metric]
+
+
 def evaluate_model(args):
     kg = KnowledgeGraph(args, bandwidth=args.bandwidth, entity_dim=args.entity_dim, entity_type_dim=args.entity_type_dim, relation_dim=args.relation_dim, emb_dropout_rate=args.emb_dropout_rate, bucket_interval=args.bucket_interval, load_graph=True)
     ## ── Read pre-train model ───────────────────────────────────────────────────
@@ -47,16 +56,35 @@ def evaluate_model(args):
             d.setdefault(src, set()).add(tgt)
         return {k: list(v) for k, v in d.items()}
 
-    test_pairs = _read_pairs_as_ids(os.path.join(args.data_dir, 'RL_model_train_val_test_data', 'test_pairs.txt'))
+    ## Checkpoints are selected on the VALIDATION split by default. Selecting
+    ## on test_pairs.txt — as this did before — chooses the epoch that scores
+    ## best on the held-out set and then reports that same set, so the reported
+    ## numbers are biased by the selection itself.
+    eval_file = os.path.join(args.data_dir, 'RL_model_train_val_test_data',
+                             f'{args.eval_split}_pairs.txt')
+    if not os.path.isfile(eval_file):
+        raise FileNotFoundError(
+            f"{eval_file} not found. Re-run step 11 (split_data_train_test.py) "
+            f"with --val_size > 0, or pass --eval_split test to accept that the "
+            f"reported metrics are selection-biased."
+        )
+    if args.eval_split == 'test':
+        args.logger.warning(
+            "Selecting the best checkpoint on the TEST split: the resulting "
+            "metrics are optimistically biased and must not be reported as "
+            "held-out performance."
+        )
+    test_pairs = _read_pairs_as_ids(eval_file)
+    args.logger.info(f"Checkpoint selection on '{args.eval_split}' split: "
+                     f"{len(test_pairs)} pairs from {eval_file}")
     eval_drug_disease_dict = _pairs_to_dict(test_pairs)
     all_pairs = _read_pairs_as_ids(os.path.join(args.data_dir, 'RL_model_train_val_test_data', 'all_pairs.txt'))
     all_drug_disease_dict = _pairs_to_dict(all_pairs)
 
     ## ── Set up ADAC model ───────────────────────────────────────────────────────
-    best_epoch = -1
-    best_recall = 0
-    best_precision = 0
-    best_hr = 0
+    best_epoch = None
+    best_epoch_path = None
+    best_score = float('-inf')
     sorted_model_files = sorted(glob(os.path.join(args.policy_net_folder, 'policy_model_epoch*.pt')),key=lambda path: int(os.path.basename(path).split('.')[0].replace('policy_model_epoch','')))
     for path in sorted_model_files:
         this_epoch = os.path.basename(path).split('.')[0].split('_')[-1]
@@ -68,20 +96,40 @@ def evaluate_model(args):
         model.policy_net.load_state_dict(model_temp)
 
         env.reset()
-        args.logger.info(f"Evaluate model with test dataset:")
+        args.logger.info(f"Evaluate model with {args.eval_split} dataset:")
         results = utils.evaluate(args, eval_drug_disease_dict, env, model, all_drug_disease_dict, save_paths=args.save_pred_paths)
-        if results['recall'] > best_recall and results['precision'] > best_precision and results['hr'] > best_hr:
+
+        ## A single score decides. The previous rule required recall, precision
+        ## AND hit rate to all improve at once, which almost never happens after
+        ## the first epoch, so later and better checkpoints were ignored — and
+        ## if no epoch satisfied it the run went on to build the path
+        ## 'policy_model_-1.pt' and crash, after deleting had begun.
+        score = _selection_score(results, args.selection_metric)
+        args.logger.info(
+            f"  {this_epoch}: recall={results['recall']:.5f} "
+            f"precision={results['precision']:.5f} hr={results['hr']:.5f} "
+            f"-> {args.selection_metric}={score:.5f}"
+        )
+        if score > best_score:
+            best_score = score
             best_epoch = this_epoch
-            best_recall = results['recall']
-            best_precision = results['precision']   
-            best_hr = results['hr']
-    
-    args.logger.info(f"Best epoch: {best_epoch}")
+            best_epoch_path = path
+
+    if best_epoch_path is None:
+        raise RuntimeError(
+            f"No usable checkpoint found in {args.policy_net_folder} "
+            f"({len(sorted_model_files)} file(s) evaluated). Nothing deleted."
+        )
+
+    args.logger.info(f"Best epoch: {best_epoch} ({args.selection_metric}={best_score:.5f})")
     best_model_save_path = os.path.join(args.policy_net_folder, 'best_moa_model.pt')
-    best_epoch_path = os.path.join(args.policy_net_folder, f'policy_model_{best_epoch}.pt')
     shutil.copyfile(best_epoch_path, best_model_save_path)
     args.logger.info(f"Best model saved to {best_model_save_path}")
+
     ## ── Delete all other models ───────────────────────────────────────────────────
+    ## Only once the winner is safely copied: this is irreversible.
+    if not os.path.isfile(best_model_save_path):
+        raise RuntimeError(f"{best_model_save_path} was not written; keeping all checkpoints")
     for path in sorted_model_files:
         if path != best_epoch_path:
             os.remove(path)
@@ -133,6 +181,13 @@ if __name__ == '__main__':
     parser.add_argument('--topk', type=int, help='top ranked diseases to recommend', default=50)
     parser.add_argument('--eval_batch_size', type=int, help='batch size for evaluation step (default: 2)', default=2)
     parser.add_argument('--save_pred_paths', action="store_true", help="whether to save the predicted paths", default=False)
+    parser.add_argument('--eval_split', type=str, default='val',
+                        choices=['val', 'test'],
+                        help="split used to rank checkpoints (default: val; "
+                             "'test' reproduces the old, selection-biased behaviour)")
+    parser.add_argument('--selection_metric', type=str, default='mean',
+                        choices=['mean', 'recall', 'precision', 'hr'],
+                        help="metric used to rank checkpoints (default: mean of recall, precision and hit rate)")
 
     args = parser.parse_args()
 

@@ -373,7 +373,8 @@ if __name__ == '__main__':
         with open(os.path.join(args.data_dir, args.text_emb_dir, args.text_emb_file_name), 'rb') as f:
             text_emb = pickle.load(f)
         _, id2entity = utils.load_index(os.path.join(args.data_dir, 'entity2freq.txt'))
-        entity_embeddings = np.array([text_emb[id2entity[key]] for key in id2entity if key != 0]).astype(float)
+        entity_embeddings = np.array(
+            [text_emb[id2entity[key]] for key in id2entity if key != 0], dtype=np.float32)
         np.save(os.path.join(kg_init_embedding_folder, 'entity_embeddings.npy'), entity_embeddings)
 
     if not os.path.isfile(os.path.join(kg_init_embedding_folder, 'relation_embeddings.npy')):

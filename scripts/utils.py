@@ -7,6 +7,7 @@ import pickle
 import random
 import re
 import sys
+import time
 
 import graph_tool.all as gt
 import joblib
@@ -49,16 +50,37 @@ def get_primary_category(categories, biolink_version='4.2.0'):
 
 ## ── Node Normalization API helpers ──────────────────────────────────────
 NODE_NORM_URL = 'https://nodenormalization-sri.renci.org/1.5/get_normalized_nodes'
+NODE_NORM_MAX_ATTEMPTS = 3
+NODE_NORM_BACKOFF_SECONDS = 5
 _node_norm_cache = {}
 
 
-def batch_normalize_curies(curies, batch_size=1000):
-    """Pre-fill the Node Norm cache for a list of CURIEs in batches."""
-    uncached = [c for c in set(curies) if c is not None and c not in _node_norm_cache]
-    if not uncached:
-        return
-    for i in range(0, len(uncached), batch_size):
-        batch = uncached[i:i + batch_size]
+class NodeNormUnavailableError(RuntimeError):
+    """The Node Normalization API could not be reached after every retry.
+
+    Raised instead of caching ``None`` for the whole batch: callers treat
+    ``None`` as "this entity does not exist", so swallowing a transport
+    failure would silently drop up to ``batch_size`` drugs or diseases from
+    the pipeline with nothing in the logs to show for it. This is the same
+    swallowed-failure path that wrote the literal name "None" into the
+    v1.0 database.
+    """
+
+
+def _post_node_norm(batch, logger=None):
+    """POST one batch of CURIEs to Node Norm, retrying transient failures.
+
+    Returns the decoded response body. Raises NodeNormUnavailableError when
+    every attempt fails, so the calling step stops rather than losing data.
+    """
+    def _warn(message):
+        if logger is not None:
+            logger.warning(message)
+        else:
+            print(f"WARNING: {message}", file=sys.stderr)
+
+    last_error = None
+    for attempt in range(1, NODE_NORM_MAX_ATTEMPTS + 1):
         try:
             resp = requests.post(
                 NODE_NORM_URL,
@@ -66,11 +88,36 @@ def batch_normalize_curies(curies, batch_size=1000):
                 timeout=60,
             )
             resp.raise_for_status()
-            results = resp.json()
-        except Exception:
-            for c in batch:
-                _node_norm_cache.setdefault(c, None)
-            continue
+            return resp.json()
+        except Exception as err:
+            last_error = err
+            _warn(f"Node Norm request for {len(batch)} CURIEs failed "
+                  f"(attempt {attempt}/{NODE_NORM_MAX_ATTEMPTS}): {err}")
+            if attempt < NODE_NORM_MAX_ATTEMPTS:
+                time.sleep(NODE_NORM_BACKOFF_SECONDS * 2 ** (attempt - 1))
+
+    raise NodeNormUnavailableError(
+        f"Node Norm API unreachable after {NODE_NORM_MAX_ATTEMPTS} attempts "
+        f"for a batch of {len(batch)} CURIEs (first CURIE: {batch[0]}). "
+        f"Last error: {last_error}"
+    )
+
+
+def batch_normalize_curies(curies, batch_size=1000, logger=None):
+    """Pre-fill the Node Norm cache for a list of CURIEs in batches.
+
+    A CURIE the API does not recognise is cached as None (a real answer).
+    A CURIE the API never answered for is not cached at all: the request is
+    retried, and NodeNormUnavailableError is raised if it keeps failing.
+    """
+    uncached = [c for c in set(curies) if c is not None and c not in _node_norm_cache]
+    if not uncached:
+        return
+
+    unresolved = 0
+    for i in range(0, len(uncached), batch_size):
+        batch = uncached[i:i + batch_size]
+        results = _post_node_norm(batch, logger=logger)
         for c in batch:
             info = results.get(c)
             if info is not None:
@@ -81,6 +128,15 @@ def batch_normalize_curies(curies, batch_size=1000):
                 }
             else:
                 _node_norm_cache[c] = None
+                unresolved += 1
+
+    if unresolved:
+        message = (f"Node Norm did not recognise {unresolved} of {len(uncached)} "
+                   f"CURIEs; those entities will be dropped by the caller")
+        if logger is not None:
+            logger.info(message)
+        else:
+            print(f"INFO: {message}", file=sys.stderr)
 
 
 def get_node_norm_info(curie):

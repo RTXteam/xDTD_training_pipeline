@@ -7,7 +7,6 @@ Usage:
     python scripts/precompute_disease_complexity.py \
         --disease_dir data/disease_sets \
         --data_path data \
-        --model_path models \
         --output data/disease_complexity.tsv \
         --cutoff 3
 """
@@ -19,7 +18,6 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--disease_dir', required=True)
     parser.add_argument('--data_path', required=True)
-    parser.add_argument('--model_path', required=True)
     parser.add_argument('--output', required=True)
     parser.add_argument('--cutoff', type=int, default=3)
     parser.add_argument('--gpu_threshold', type=int, default=3000,
@@ -34,32 +32,34 @@ def main():
     import numpy as np
     import graph_tool.all as gt
     import utils
+    from creativeDTD import UNINFORMATIVE_PREDICATES
 
     logger.info("Loading KG data...")
     data_path = os.path.abspath(args.data_path)
-    model_path = os.path.abspath(args.model_path)
-
-    entity2id = utils.load_index(os.path.join(data_path, 'entity2freq.txt'))
-    relation2id = utils.load_index(os.path.join(data_path, 'relation2freq.txt'))
-    id2entity = {v: k for k, v in entity2id.items()}
-
-    import knowledge_graph as KG
-    kg = KG.KnowledgeGraph(data_path, model_path, bandwidth=3000,
-                           entity2id=entity2id, relation2id=relation2id,
-                           max_path=args.cutoff, use_gpu=False)
+    # bandwidth must match the KG that run_xDTD_pool.py and gpu_rescue.py use
+    kg = utils.KnowledgeGraph(data_path, bandwidth=3000, logger=logger)
+    entity2id = kg.entity2id
 
     logger.info("Building graph-tool graph...")
     G, etype = utils.load_gt_kg(kg)
     logger.info(f"Graph: {G.num_vertices()} vertices, {G.num_edges()} edges")
 
+    # Count drugs the same way as creativeDTD.filter_drugs_with_paths: ignore
+    # edges with only uninformative relations, and follow drug → disease paths
+    uninformative = {kg.relation2id[p] for p in UNINFORMATIVE_PREDICATES
+                     if p in kg.relation2id}
+    keep = G.new_edge_property("bool")
+    for e in G.edges():
+        keep[e] = bool(etype[e] - uninformative)
+    G.set_edge_filter(keep)
+    G_rev = gt.GraphView(G, reversed=True)
+
     drug_file = os.path.join(data_path, 'filtered_drug_nodes_for_precomputation.pkl')
     import pickle
     with open(drug_file, 'rb') as f:
         drug_curies = pickle.load(f)
-    drug_ids = set()
-    for curie in drug_curies:
-        if curie in entity2id:
-            drug_ids.add(entity2id[curie])
+    drug_ids = np.array(sorted({entity2id[c] for c in drug_curies
+                                if c in entity2id}))
     logger.info(f"Drug nodes: {len(drug_ids)}")
 
     disease_files = sorted([
@@ -86,16 +86,9 @@ def main():
             results.append((disease_curie, 0))
             continue
 
-        count = 0
-        try:
-            dist_map = gt.shortest_distance(G, source=G.vertex(disease_id),
-                                            max_dist=args.cutoff)
-            dists = dist_map.a
-            for did in drug_ids:
-                if dists[did] <= args.cutoff:
-                    count += 1
-        except Exception:
-            count = 0
+        dists = gt.shortest_distance(G_rev, source=disease_id,
+                                     max_dist=args.cutoff).a
+        count = int((dists[drug_ids] <= args.cutoff).sum())
 
         results.append((disease_curie, count))
 

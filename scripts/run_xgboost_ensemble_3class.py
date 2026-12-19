@@ -221,6 +221,7 @@ def train_single_shard(train_X, train_y,
                     f"early_stopping={'on ('+str(early_stopping_rounds)+')' if use_early_stop else 'off'}")
 
     best_score = [-1.0]
+    best_iters = [None]
     trial_count = [0]
 
     def objective(params):
@@ -259,6 +260,7 @@ def train_single_shard(train_X, train_y,
 
         if score > best_score[0]:
             best_score[0] = score
+            best_iters[0] = actual_iters
 
         if logger and trial_count[0] % 5 == 0:
             iter_info = f", iters={actual_iters}/{n_est}" if use_early_stop else ""
@@ -283,6 +285,14 @@ def train_single_shard(train_X, train_y,
         'reg_lambda': float(result.x[2]),
         'n_estimators': int(result.x[3]),
     }
+
+    if use_early_stop and best_iters[0]:
+        requested = best_params['n_estimators']
+        best_params['n_estimators'] = int(best_iters[0])
+        if logger and best_params['n_estimators'] != requested:
+            logger.info(f"  Early stopping: winning trial used "
+                        f"{best_params['n_estimators']} of {requested} rounds; "
+                        f"refitting with that count")
 
     if logger:
         logger.info(f"  Best: F1={-result.fun:.5f}, params={best_params}")
@@ -478,10 +488,14 @@ if __name__ == "__main__":
     if not os.path.exists(emb_path):
         entity2id, id2entity = utils.load_index(os.path.join(args.data_dir, 'entity2freq.txt'))
         zero_dim = len(next(iter(entity_embeddings_dict.values())))
-        entity_embeddings = [
-            entity_embeddings_dict[id2entity[eid]] if eid != 0 else np.zeros(zero_dim)
+        # float32 throughout: node2vec emits float32, but a float64 pad row
+        # would promote the whole matrix and double it on disk and in the
+        # memory of every Step 19 worker (6.87 GB vs 3.43 GB here).
+        entity_embeddings = np.asarray([
+            entity_embeddings_dict[id2entity[eid]] if eid != 0
+            else np.zeros(zero_dim, dtype=np.float32)
             for eid in id2entity
-        ]
+        ], dtype=np.float32)
         np.save(emb_path, entity_embeddings)
         logger.info(f"Saved entity_embeddings.npy ({len(entity_embeddings)} entities, dim={zero_dim})")
 

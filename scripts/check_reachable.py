@@ -55,7 +55,7 @@ if __name__ == '__main__':
     combined_df = pl.read_csv(args.combined_expert_paths, separator='\t')
     all_curies = combined_df['subject'].to_list() + combined_df['object'].to_list()
     logger.info(f"Batch-normalizing {len(set(all_curies))} unique CURIEs via Node Norm API")
-    utils.batch_normalize_curies(list(set(all_curies)))
+    utils.batch_normalize_curies(list(set(all_curies)), logger=logger)
     canon_pairs = list({
         (utils.get_canonical_curie(s), utils.get_canonical_curie(o))
         for s, o in zip(combined_df['subject'].to_list(), combined_df['object'].to_list())

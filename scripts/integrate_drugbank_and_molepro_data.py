@@ -63,7 +63,7 @@ class MoleProData:
                 raw_node_ids.append(row[0])
 
         self.logger.info(f"Normalizing {len(raw_node_ids)} MolePro nodes via Node Normalization API")
-        utils.batch_normalize_curies(raw_node_ids)
+        utils.batch_normalize_curies(raw_node_ids, logger=self.logger)
 
         self.nodes_dict = {}
         norm_map = {}

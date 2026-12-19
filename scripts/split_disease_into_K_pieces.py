@@ -1,6 +1,8 @@
 import argparse
+import glob
 import os
 import pickle
+import re
 import sys
 
 import numpy as np
@@ -66,30 +68,63 @@ if __name__ == "__main__":
     os.makedirs(os.path.join(args.data_dir, 'filtered_drugs'), exist_ok=True)
 
     ## ── Filter drug nodes by RxCUI ids ──────────────────────────────────────────────
-    existing_drug_curies = list(set([curie for x in os.listdir(os.path.join(args.data_dir, 'filtered_drugs')) for curie in set(pl.read_csv(f"{args.data_dir}/filtered_drugs/{x}", separator='\t')['curie'].to_list())]))
-    drug_list = list(set(drug_nodes).difference(set(existing_drug_curies)))
-    offset = len(existing_drug_curies)
+    BATCH_SIZE = 1000
+    filtered_dir = os.path.join(args.data_dir, 'filtered_drugs')
+    batch_files = sorted(glob.glob(os.path.join(filtered_dir, 'batch_*.tsv')))
+
+    existing_drug_curies = set()
+    for path in batch_files:
+        existing_drug_curies.update(pl.read_csv(path, separator='\t')['curie'].to_list())
+
+    batch_numbers = [int(m.group(1)) for m in
+                     (re.fullmatch(r'batch_(\d+)\.tsv', os.path.basename(p)) for p in batch_files)
+                     if m]
+    next_batch = max(batch_numbers, default=0) + 1
+
+    drug_list = sorted(set(drug_nodes).difference(existing_drug_curies))
+    logger.info(f"{len(existing_drug_curies)} drugs already recorded in {len(batch_files)} "
+                f"batch file(s); {len(drug_list)} left to process, "
+                f"next batch number {next_batch}")
+
+    def flush(rows, batch_number):
+        """Write one batch via a temporary file, so an interrupted run cannot
+        leave a half-written batch that a later resume would read as complete."""
+        out_df = pl.DataFrame(rows, schema=['curie', 'has_rxcui'], orient='row')
+        final_path = os.path.join(filtered_dir, f"batch_{batch_number}.tsv")
+        if os.path.exists(final_path):
+            raise RuntimeError(f"Refusing to overwrite existing batch file {final_path}")
+        tmp_path = final_path + '.part'
+        out_df.write_csv(tmp_path, separator='\t')
+        os.replace(tmp_path, final_path)
+        logger.info(f"Wrote {len(rows)} drugs to {final_path}")
 
     filtered_drug_nodes = []
-    for index, drug_curie in enumerate(tqdm(drug_list)):
+    for drug_curie in tqdm(drug_list):
         logger.info(f"Processing {drug_curie}")
-        index += offset
-        if index != 0 + offset and index % 1000 == 0:
-            if len(filtered_drug_nodes) != 0:
-                out_df = pl.DataFrame(filtered_drug_nodes, schema=['curie', 'has_rxcui'], orient='row')
-                filtered_drug_nodes = []
-                out_df.write_csv(os.path.join(args.data_dir, 'filtered_drugs', f"batch_{int(index/1000)}.tsv"), separator='\t')
-        if len(dc.get_rxcui_results(drug_curie, use_curie_name=False)) > 0:
-            filtered_drug_nodes += [(drug_curie, True)]
-        else:
-            filtered_drug_nodes += [(drug_curie, False)]
-    if len(filtered_drug_nodes) != 0:
-        out_df = pl.DataFrame(filtered_drug_nodes, schema=['curie', 'has_rxcui'], orient='row')
-        out_df.write_csv(os.path.join(args.data_dir, 'filtered_drugs', f"batch_{int(index/1000)+1}.tsv"), separator='\t')
+        has_rxcui = len(dc.get_rxcui_results(drug_curie, use_curie_name=False)) > 0
+        filtered_drug_nodes.append((drug_curie, has_rxcui))
+        if len(filtered_drug_nodes) == BATCH_SIZE:
+            flush(filtered_drug_nodes, next_batch)
+            next_batch += 1
+            filtered_drug_nodes = []
+    if filtered_drug_nodes:
+        flush(filtered_drug_nodes, next_batch)
 
     ## group all drug results together and save it to a pkl file
-    existing_drug_curies = pl.concat([pl.read_csv(f"{args.data_dir}/filtered_drugs/{x}", separator='\t') for x in os.listdir(os.path.join(args.data_dir, 'filtered_drugs'))])
-    existing_drug_curies = list(existing_drug_curies.filter(pl.col('has_rxcui') == True).select('curie').to_series().to_list())
+    batch_files = sorted(glob.glob(os.path.join(filtered_dir, 'batch_*.tsv')))
+    all_recorded = pl.concat([pl.read_csv(p, separator='\t') for p in batch_files])
+
+    missing = set(drug_nodes) - set(all_recorded['curie'].to_list())
+    if missing:
+        raise RuntimeError(
+            f"{len(missing)} drug node(s) have no record in filtered_drugs/, "
+            f"e.g. {sorted(missing)[:5]}"
+        )
+
+    existing_drug_curies = all_recorded.filter(
+        pl.col('has_rxcui') == True)['curie'].to_list()
+    logger.info(f"{all_recorded.height} drugs recorded across {len(batch_files)} "
+                f"batch file(s); {len(existing_drug_curies)} have an RxCUI")
     with open(os.path.join(args.data_dir, 'filtered_drug_nodes_for_precomputation.pkl'), 'wb') as f:
         pickle.dump(existing_drug_curies, f)
 

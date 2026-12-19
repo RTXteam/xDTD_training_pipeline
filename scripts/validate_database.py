@@ -143,7 +143,9 @@ def run_checks(db_path, kg_names, logger):
     for col in ["tn_score", "tp_score", "unknown_score"]:
         bad = conn.execute(
             f"SELECT COUNT(*) FROM PREDICTION_SCORE_TABLE "
-            f"WHERE {col} < 0 OR {col} > 1"
+            # NULL < 0 is NULL, not true, so a NULL score would slip past a
+            # bare range test; it has to be named explicitly.
+            f"WHERE {col} IS NULL OR {col} < 0 OR {col} > 1"
         ).fetchone()[0]
         check(f"PREDICTION_SCORE_TABLE.{col} in [0,1]", bad == 0,
               f"{bad} out-of-range values")
@@ -152,23 +154,36 @@ def run_checks(db_path, kg_names, logger):
     return n_pass, n_fail, results
 
 
-def _read_last_jsonl_line(filepath):
-    """Read the last non-empty line from a JSONL file efficiently."""
-    try:
-        with open(filepath, 'rb') as f:
-            f.seek(0, 2)
-            size = f.tell()
-            # 100 KB buffer — handles even very long JSONL lines
-            f.seek(max(0, size - 102400))
-            chunk = f.read()
-            lines = chunk.split(b'\n')
-            for line in reversed(lines):
+SAMPLE_SIZE = 50
+
+
+def _sample_jsonl_evenly(filepath, n_lines, n_sample=SAMPLE_SIZE):
+    """Parse n_sample rows spread evenly over the file, first and last included.
+
+    Sampling only the head of the file would miss attribute loss confined to
+    one region of the KG, so the indices are spaced across the whole file.
+    Returns [] when the line count is unknown.
+    """
+    if n_lines <= 0:
+        return []
+    n_sample = min(n_sample, n_lines)
+    if n_sample == 1:
+        targets = [0]
+    else:
+        targets = [round(i * (n_lines - 1) / (n_sample - 1))
+                   for i in range(n_sample)]
+    wanted = set(targets)
+    last = targets[-1]
+    parsed = {}
+    with open(filepath) as f:
+        for i, line in enumerate(f):
+            if i in wanted:
                 line = line.strip()
                 if line:
-                    return json.loads(line.decode('utf-8'))
-    except (json.JSONDecodeError, OSError):
-        return None
-    return None
+                    parsed[i] = json.loads(line)
+            if i >= last:
+                break
+    return [parsed[i] for i in sorted(parsed)]
 
 
 def run_jsonl_checks(db_path, nodes_jsonl, edges_jsonl, logger):
@@ -193,6 +208,7 @@ def run_jsonl_checks(db_path, nodes_jsonl, edges_jsonl, logger):
 
     # ── Check 8: Row counts match JSONL ─────────────────────────────────
     logger.info("=== Check 8: Mapping table counts match JSONL source ===")
+    line_counts = {}
     for table, jsonl_path, label in [
         ("NODE_MAPPING_TABLE", nodes_jsonl, "nodes.jsonl"),
         ("EDGE_MAPPING_TABLE", edges_jsonl, "edges.jsonl"),
@@ -207,6 +223,7 @@ def run_jsonl_checks(db_path, nodes_jsonl, edges_jsonl, logger):
             capture_output=True, text=True, timeout=300,
         )
         jsonl_count = int(wc.stdout.split()[0])
+        line_counts[label] = jsonl_count
         logger.info(f"  {label}: {jsonl_count:,} lines")
 
         diff = abs(db_count - jsonl_count)
@@ -221,16 +238,10 @@ def run_jsonl_checks(db_path, nodes_jsonl, edges_jsonl, logger):
     logger.info("=== Check 9: Node attributes preserved in DB ===")
     NODE_CORE_KEYS = frozenset({'id', 'name', 'category'})
 
-    sample_nodes = []
-    with open(nodes_jsonl) as f:
-        for i, line in enumerate(f):
-            if i >= 50:
-                break
-            sample_nodes.append(json.loads(line))
-
-    last_node = _read_last_jsonl_line(nodes_jsonl)
-    if last_node and last_node['id'] != sample_nodes[-1]['id']:
-        sample_nodes.append(last_node)
+    sample_nodes = _sample_jsonl_evenly(
+        nodes_jsonl, line_counts.get("nodes.jsonl", 0))
+    logger.info(f"  sampling {len(sample_nodes)} nodes spread evenly "
+                f"across nodes.jsonl")
 
     missing_nodes = 0
     missing_attrs = []
@@ -270,12 +281,12 @@ def run_jsonl_checks(db_path, nodes_jsonl, edges_jsonl, logger):
                 value_mismatches.append(
                     (node['id'], key, db_extra[key], node[key]))
 
-    check(f"All {len(sample_nodes)} sample nodes found in DB",
+    check(f"All {len(sample_nodes)} sampled nodes found in DB",
           missing_nodes == 0,
           f"{missing_nodes} nodes not found")
 
     check(f"All node attributes present in extra_attributes "
-          f"({len(sample_nodes)} nodes checked)",
+          f"({len(sample_nodes)} nodes spread across nodes.jsonl)",
           len(missing_attrs) == 0,
           f"{len(missing_attrs)} missing: {missing_attrs[:5]}")
 
@@ -289,16 +300,10 @@ def run_jsonl_checks(db_path, nodes_jsonl, edges_jsonl, logger):
     EDGE_CORE_KEYS = frozenset(
         {'subject', 'predicate', 'object', 'id', 'category'})
 
-    sample_edges = []
-    with open(edges_jsonl) as f:
-        for i, line in enumerate(f):
-            if i >= 50:
-                break
-            sample_edges.append(json.loads(line))
-
-    last_edge = _read_last_jsonl_line(edges_jsonl)
-    if last_edge and last_edge.get('id') != sample_edges[-1].get('id'):
-        sample_edges.append(last_edge)
+    sample_edges = _sample_jsonl_evenly(
+        edges_jsonl, line_counts.get("edges.jsonl", 0))
+    logger.info(f"  sampling {len(sample_edges)} edges spread evenly "
+                f"across edges.jsonl")
 
     missing_edges = 0
     missing_attrs = []
@@ -338,12 +343,12 @@ def run_jsonl_checks(db_path, nodes_jsonl, edges_jsonl, logger):
                 value_mismatches.append(
                     (edge_id, key, db_extra[key], edge[key]))
 
-    check(f"All {len(sample_edges)} sample edges found in DB",
+    check(f"All {len(sample_edges)} sampled edges found in DB",
           missing_edges == 0,
           f"{missing_edges} edges not found")
 
     check(f"All edge attributes present in extra_attributes "
-          f"({len(sample_edges)} edges checked)",
+          f"({len(sample_edges)} edges spread across edges.jsonl)",
           len(missing_attrs) == 0,
           f"{len(missing_attrs)} missing: {missing_attrs[:5]}")
 

@@ -32,6 +32,33 @@ VALID_DRUG_CATEGORIES = {'biolink:SmallMolecule', 'biolink:Drug', 'biolink:Chemi
 VALID_DISEASE_CATEGORIES = {'biolink:Disease', 'biolink:PhenotypicFeature'}
 
 
+def drop_conflicting_pairs(tp_pairs, tn_pairs, logger):
+    """Remove (drug_id, disease_id) pairs that are labelled both TP and TN.
+    
+    """
+    tp_keys = set(zip(tp_pairs['drug_id'].to_list(), tp_pairs['disease_id'].to_list()))
+    tn_keys = set(zip(tn_pairs['drug_id'].to_list(), tn_pairs['disease_id'].to_list()))
+    conflicts = tp_keys & tn_keys
+    if not conflicts:
+        logger.info("No pairs labelled both TP and TN")
+        return tp_pairs, tn_pairs
+
+    logger.warning(
+        f"{len(conflicts)} pair(s) labelled both TP and TN after normalization; "
+        f"dropping from both sets"
+    )
+    for drug_id, disease_id in sorted(conflicts):
+        logger.warning(f"  conflicting pair dropped: {drug_id} | {disease_id}")
+
+    conflict_df = pl.DataFrame(
+        sorted(conflicts), schema=['drug_id', 'disease_id'], orient='row')
+    tp_clean = tp_pairs.join(conflict_df, on=['drug_id', 'disease_id'], how='anti')
+    tn_clean = tn_pairs.join(conflict_df, on=['drug_id', 'disease_id'], how='anti')
+    logger.info(f"TP: {tp_pairs.height} -> {tp_clean.height}, "
+                f"TN: {tn_pairs.height} -> {tn_clean.height}")
+    return tp_clean, tn_clean
+
+
 def normalize_ec_pairs(df, biolink_version, logger):
     """Normalize EC GT pairs and produce PSU-format DataFrame.
 
@@ -42,7 +69,7 @@ def normalize_ec_pairs(df, biolink_version, logger):
         df['source'].unique().to_list() + df['target'].unique().to_list()
     ))
     logger.info(f"Batch-normalizing {len(all_curies)} unique CURIEs from EC GT")
-    utils.batch_normalize_curies(all_curies)
+    utils.batch_normalize_curies(all_curies, logger=logger)
 
     rows = []
     dropped_norm = 0
@@ -97,12 +124,24 @@ if __name__ == '__main__':
                         help="Path to disease_list.txt from step4")
     parser.add_argument("--graph_nodes", type=str, required=True,
                         help="Path to intersected_graph_nodes_info.txt")
+    parser.add_argument("--drug_list_out", type=str, required=True,
+                        help="Augmented drug list written by this step "
+                             "(must NOT be step4's drug_list.txt)")
+    parser.add_argument("--disease_list_out", type=str, required=True,
+                        help="Augmented disease list written by this step "
+                             "(must NOT be step4's disease_list.txt)")
     parser.add_argument("--biolink_version", type=str, default="4.2.0")
     parser.add_argument("--output_folder", type=str, required=True)
     parser.add_argument("--log_dir", type=str, default=os.path.join(ROOTPath, "log_folder"))
     parser.add_argument("--log_name", type=str,
                         default="step5_convert_ec_ground_truth.log")
     args = parser.parse_args()
+
+    step4_lists = {os.path.abspath(args.drug_list), os.path.abspath(args.disease_list)}
+    for flag, out_path in (('--drug_list_out', args.drug_list_out),
+                           ('--disease_list_out', args.disease_list_out)):
+        if os.path.abspath(out_path) in step4_lists:
+            parser.error(f"{flag} must differ from the step4 list it augments; got {out_path}")
 
     logger = utils.get_logger(os.path.join(args.log_dir, args.log_name))
     logger.info(args)
@@ -139,6 +178,10 @@ if __name__ == '__main__':
     logger.info("=== Processing contraindication pairs (y=0 → TN) ===")
     tn_ec = ec_gt.filter(pl.col('y') == 0)
     tn_pairs = normalize_ec_pairs(tn_ec, args.biolink_version, logger)
+
+    # ── Drop pairs that came out labelled both ways ──────────────────────
+    logger.info("=== Checking for TP/TN label conflicts ===")
+    tp_pairs, tn_pairs = drop_conflicting_pairs(tp_pairs, tn_pairs, logger)
 
     # ── Augment drug/disease lists ───────────────────────────────────────
     logger.info("=== Augmenting drug/disease lists ===")
@@ -177,19 +220,16 @@ if __name__ == '__main__':
     logger.info(f"New drugs to add (in KG): {len(new_drug_rows)}")
     logger.info(f"New diseases to add (in KG): {len(new_disease_rows)}")
 
-    if new_drug_rows:
-        updated_drug_df = pl.concat([existing_drug_df, pl.DataFrame(new_drug_rows)])
-        updated_drug_df.write_csv(args.drug_list, separator='\t')
-        logger.info(f"Updated drug_list: {existing_drug_df.height} → "
-                     f"{updated_drug_df.height}")
 
-    if new_disease_rows:
-        updated_disease_df = pl.concat(
-            [existing_disease_df, pl.DataFrame(new_disease_rows)]
-        )
-        updated_disease_df.write_csv(args.disease_list, separator='\t')
-        logger.info(f"Updated disease_list: {existing_disease_df.height} → "
-                     f"{updated_disease_df.height}")
+    for label, existing_df, new_rows, out_path in (
+        ('drug_list', existing_drug_df, new_drug_rows, args.drug_list_out),
+        ('disease_list', existing_disease_df, new_disease_rows, args.disease_list_out),
+    ):
+        updated = (pl.concat([existing_df, pl.DataFrame(new_rows)])
+                   if new_rows else existing_df)
+        updated.write_csv(out_path, separator='\t')
+        logger.info(f"Augmented {label}: {existing_df.height} → {updated.height} "
+                    f"→ {out_path}")
 
     # ── Filter and save ──────────────────────────────────────────────────
     logger.info("=== Filtering pairs by KG presence ===")

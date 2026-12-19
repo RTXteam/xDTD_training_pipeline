@@ -546,6 +546,11 @@ def main():
     parser.add_argument("--disease_dir", type=str, required=True)
     parser.add_argument("--workers", type=int, default=60)
     parser.add_argument("--use_gpu", action="store_true", default=False)
+    parser.add_argument("--build_cache_only", action="store_true", default=False,
+                        help="Build the shared KG cache and exit, without "
+                             "processing any disease. Used by the coordinator "
+                             "so that GPU workers never start before the cache "
+                             "they read has been written.")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--N_drugs", type=int, default=25)
     parser.add_argument("--N_paths", type=int, default=25)
@@ -587,9 +592,12 @@ def main():
     # ── Phase 1: build cache in isolated subprocess ─────────────────────────
     cache_dir = os.path.join(args.out_dir, ".kg_cache")
     _cache_dir = cache_dir
-    manifest_path = os.path.join(cache_dir, "bucket_manifest.json")
+    # _build_cache writes policy_path.txt last, so its presence (not the
+    # earlier bucket_manifest.json) is what proves the cache is complete.
+    # A run killed between the two would otherwise look finished.
+    cache_marker = os.path.join(cache_dir, "policy_path.txt")
 
-    if not os.path.exists(manifest_path):
+    if not os.path.exists(cache_marker):
         print("[pool] Phase 1: building KG cache (subprocess) ...", flush=True)
         ctx = mp.get_context("spawn")
         builder = ctx.Process(
@@ -605,6 +613,11 @@ def main():
         print("[pool] Phase 1 complete — cache built", flush=True)
     else:
         print("[pool] Cache already exists, skipping Phase 1", flush=True)
+
+    if args.build_cache_only:
+        print("[pool] --build_cache_only given; cache is ready, exiting",
+              flush=True)
+        return
 
     # ── Phase 2: load cache (NO torch import) ───────────────────────────────
     print("[pool] Phase 2: loading cache (numpy mmap + pickle) ...", flush=True)

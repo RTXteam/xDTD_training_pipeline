@@ -29,3 +29,13 @@ models/
 
 # results folder
 results/
+
+# reports folder
+reports/
+
+# archive scripts folder
+scripts/archive
+
+# all generated database and its md5sum
+*.db
+*.db.md5
