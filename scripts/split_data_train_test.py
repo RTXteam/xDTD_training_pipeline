@@ -8,7 +8,7 @@
   - TP pairs separated into 'in expert' and 'not in expert' groups, drawn
     independently to preserve expert-path proportionality; reservation runs
     across both groups, preferring expert pairs so each drug keeps its
-    DrugMechDB demonstration in training
+    expert demonstration in training
   - No y=2 synthetic negatives (generated per-shard in XGBoost ensemble script)
   - Optionally splits expert demonstration paths by train/test for RL pipeline
 """
