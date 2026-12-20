@@ -288,8 +288,8 @@ if __name__ == '__main__':
     parser.add_argument('--data_dir', type=str, help='Full path of data folder', default=os.path.join(ROOTPath, "data"))
     parser.add_argument('--path_file_name', type=str, default='expert_demonstration_relation_entity_max3.pkl', help='expert demonstration path file name')
     parser.add_argument('--path_trans_file_name', type=str, default='expert_transitions.pkl', help='expert transitions path file name')
-    parser.add_argument('--text_emb_file_name', type=str, help='The name of text embedding file', default='embedding_biobert_namecat.pkl')
-    parser.add_argument('--text_emb_dir', type=str, help='Subdirectory under data_dir for text/entity embeddings (default: text_embedding)', default='text_embedding')
+    parser.add_argument('--text_emb_file_name', type=str, help='The name of the entity embedding file (default: the Node2Vec embeddings from step 12)', default='node2vec_entity_embeddings.pkl')
+    parser.add_argument('--text_emb_dir', type=str, help='Subdirectory under data_dir holding that file (default: node2vec_output)', default='node2vec_output')
     parser.add_argument('--expert_dir_name', type=str, help='The name of expert path directory', default='expert_path_files')
     parser.add_argument("--output_folder", type=str, help="The path of output folder", default=os.path.join(ROOTPath, "models"))
 

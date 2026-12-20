@@ -29,7 +29,7 @@ _STATE_HISTORY = str(config['MODELINFO']['PARAMS']['STATE_HISTORY'])
 
 ## Create Required Folders
 for _d in ["data", "data/ground_truth_pairs", "data/drug_disease_list",
-           "data/node2vec_output", "data/text_embedding",
+           "data/node2vec_output",
            "data/kg_init_embeddings", "data/expert_path_files",
            "data/pretrain_reward_shaping_model_train_val_test_data_3class",
            "log_folder", "models", "results", "reports", "reports/figures"]:
